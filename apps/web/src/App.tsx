@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { FormEvent, ReactNode, SVGProps } from "react";
+import RelayApp from "./relay/RelayApp";
 import {
   addActivity,
   createVaultSession,
@@ -47,17 +48,26 @@ import {
   restorePasskeySession,
 } from "./lib/passkeyWallet";
 import {
-  RECOVERY_WARNING,
-  buildRecoveryEmailBody,
   getRecoveryRecord,
-  hasCompletedRecovery,
-  openRecoveryMailto,
+  markRecoverySetupDone,
   recordBackupPasskey,
-  recordRecoveryEmail,
+  recordEmailVerified,
   validateRecoveryEmail,
-  type RecoveryMethod,
   type RecoveryRecord,
 } from "./lib/passkeyRecovery";
+import {
+  EmailOtpError,
+  fetchVerificationStatus,
+  isCompleteCode,
+  normalizeCode,
+  requestCode,
+  resendCode,
+  verifyCode,
+  type SendCodeResult,
+} from "./lib/emailVerification";
+import EmailVerificationPanel from "./components/EmailVerificationPanel";
+import RecoverySetupPanel from "./components/RecoverySetupPanel";
+import WalletDetails from "./components/WalletDetails";
 import { cleanInterfaceMessage } from "./lib/uiText";
 import type { ContractOperationResult } from "./lib/soroban";
 import {
@@ -267,6 +277,8 @@ function App() {
   const [cloudVaultInfo, setCloudVaultInfo] = useState<CloudVaultInfo | null>(null);
   const [cloudSyncResult, setCloudSyncResult] = useState<CloudSyncResult | null>(null);
   const [section, setSection] = useState<Section>(() => sectionFromHash());
+  // Relay lives under #relay and renders instead of the Stellar vault shell.
+  const [relayOpen, setRelayOpen] = useState(() => window.location.hash.startsWith("#relay"));
   const [documents, setDocuments] = useState<VaultDocument[]>([]);
   const [workspaces, setWorkspaces] = useState<VaultWorkspace[]>([]);
   const [savedLinks, setSavedLinks] = useState<VaultSavedLink[]>([]);
@@ -276,17 +288,24 @@ function App() {
   const [walletError, setWalletError] = useState("");
   const [walletMenuOpen, setWalletMenuOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
-  const [onboardingStage, setOnboardingStage] = useState<"intro" | "creating" | "connecting" | "success" | "select" | "recovery">("intro");
+  const [onboardingStage, setOnboardingStage] = useState<"intro" | "creating" | "connecting" | "success" | "select" | "email" | "verify" | "recovery">("intro");
   const [displayName, setDisplayName] = useState("");
   const [passkeyCandidates, setPasskeyCandidates] = useState<string[]>([]);
-  // Mandatory email recovery backup for passkey wallets. The stage ref
-  // exists because the Escape handler is registered once and would
-  // otherwise close over the stale stage from the first render.
+  // Email OTP verification + recovery setup. The stage ref exists
+  // because the Escape handler is registered once and would otherwise
+  // close over the stale stage from the first render. The close
+  // button, scrim click and Escape stay blocked on stages email,
+  // verify and recovery — the wallet must be verified and set up
+  // before the user continues.
   const [recoveryEmail, setRecoveryEmail] = useState("");
   const [recoveryError, setRecoveryError] = useState("");
-  const [recoveryAction, setRecoveryAction] = useState<RecoveryMethod | null>(null);
-  const [recoveryActionMessage, setRecoveryActionMessage] = useState("");
   const [recoveryRecord, setRecoveryRecord] = useState<RecoveryRecord | null>(null);
+  const [otpCode, setOtpCode] = useState("");
+  const [verificationBusy, setVerificationBusy] = useState(false);
+  const [resendBusy, setResendBusy] = useState(false);
+  const [verification, setVerification] = useState<SendCodeResult | null>(null);
+  const [emailVerified, setEmailVerified] = useState(false);
+  const [verifiedEmail, setVerifiedEmail] = useState("");
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupMessage, setBackupMessage] = useState("");
   const onboardingStageRef = useRef(onboardingStage);
@@ -369,7 +388,7 @@ function App() {
   useEffect(() => {
     let alive = true;
     void hasLocalVault().then((exists) => { if (alive) setAccessMode(exists ? "locked" : "setup"); }).catch(() => { if (alive) { setAccessMode("setup"); setAccessError("This browser could not open local vault storage."); } });
-    const onHashChange = () => setSection(sectionFromHash());
+    const onHashChange = () => { setSection(sectionFromHash()); setRelayOpen(window.location.hash.startsWith("#relay")); };
     window.addEventListener("hashchange", onHashChange);
     return () => { alive = false; window.removeEventListener("hashchange", onHashChange); };
   }, []);
@@ -426,10 +445,11 @@ function App() {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); setCommandOpen(true); setCommandQuery(""); }
       if (event.key === "Escape") {
         setCommandOpen(false); setDrawerOpen(false); setModal(null); setWalletMenuOpen(false);
-        // The mandatory recovery step cannot be escaped: the wallet
-        // must be backed up before the user continues. The ref is
-        // needed because this handler is registered once.
-        if (!walletBusy && onboardingStageRef.current !== "recovery") setOnboardingOpen(false);
+        // The email verification and recovery setup stages cannot be
+        // escaped: the wallet must be verified and set up before the
+        // user continues. The ref is needed because this handler is
+        // registered once.
+        if (!walletBusy && !["email", "verify", "recovery"].includes(onboardingStageRef.current)) setOnboardingOpen(false);
       }
     }
     window.addEventListener("keydown", onKeyDown);
@@ -440,8 +460,11 @@ function App() {
 
   // Silent passkey session restore once the vault is unlocked. A stored
   // session never creates a wallet; it only reconnects an existing one.
-  // A restored passkey wallet with no completed email recovery backup
-  // is sent straight to the mandatory recovery step.
+  // Routing is decided by the server verification status, never by the
+  // local record alone: a restored wallet that is verified server-side
+  // and finished setup goes straight in; verified but not set up goes
+  // to recovery setup; a live code goes to the verify stage; anything
+  // else goes to email entry.
   useEffect(() => {
     if (!session || passkeyRestoredRef.current) return;
     passkeyRestoredRef.current = true;
@@ -449,26 +472,78 @@ function App() {
       if (!restored || sessionRef.current !== session) return;
       setWallet(restored);
       void refreshPasskeyBalance(restored);
-      if (!hasCompletedRecovery(restored.address)) {
-        startRecoveryStep(restored);
-        setOnboardingOpen(true);
-      } else {
-        setRecoveryRecord(getRecoveryRecord(restored.address));
-      }
+      void routeRestoredWallet(restored);
     }).catch(() => undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session]);
 
-  /** Reset the recovery form for a wallet and load any stored record. */
-  function startRecoveryStep(connected: ConnectedWallet) {
+  /**
+   * Route a connected/restored passkey wallet through the email
+   * verification flow using the server status as the source of truth.
+   * Falls back to the email stage when the status cannot be reached.
+   */
+  async function routeRestoredWallet(connected: ConnectedWallet) {
+    const record = getRecoveryRecord(connected.address);
+    setRecoveryRecord(record);
+    setEmailVerified(false);
+    setVerifiedEmail("");
+    setOtpCode("");
+    setVerification(null);
+    setRecoveryError("");
+    setBackupMessage("");
+    try {
+      const status = await fetchVerificationStatus(connected.address);
+      if (status.verified) {
+        const email = status.email ?? record?.email ?? "";
+        setEmailVerified(true);
+        setVerifiedEmail(email);
+        setRecoveryEmail(email);
+        if (email) {
+          try {
+            setRecoveryRecord(recordEmailVerified(connected.address, email, status.verifiedAt ?? undefined));
+          } catch { /* Local bookkeeping must not block the flow. */ }
+        }
+        if (record?.recoverySetupDone) {
+          setOnboardingOpen(false);
+          return;
+        }
+        setOnboardingStage("recovery");
+        setOnboardingOpen(true);
+        return;
+      }
+      if (status.codeSent && status.expiresAt && Date.parse(status.expiresAt) > Date.now()) {
+        const email = status.email ?? record?.email ?? "";
+        setRecoveryEmail(email);
+        setVerification({
+          email,
+          sentAt: status.sentAt ?? new Date().toISOString(),
+          expiresAt: status.expiresAt,
+          resendAvailableAt: status.resendAvailableAt ?? status.expiresAt,
+        });
+        setOnboardingStage("verify");
+        setOnboardingOpen(true);
+        return;
+      }
+    } catch {
+      // Status unreachable: never trust the local record alone.
+    }
+    setRecoveryEmail(record?.email ?? "");
+    setOnboardingStage("email");
+    setOnboardingOpen(true);
+  }
+
+  /** Reset the verification form for a wallet and load any stored record. */
+  function startEmailStep(connected: ConnectedWallet) {
     const record = getRecoveryRecord(connected.address);
     setRecoveryRecord(record);
     setRecoveryEmail(record?.email ?? "");
     setRecoveryError("");
-    setRecoveryAction(null);
-    setRecoveryActionMessage("");
+    setOtpCode("");
+    setVerification(null);
+    setEmailVerified(false);
+    setVerifiedEmail("");
     setBackupMessage("");
-    setOnboardingStage("recovery");
+    setOnboardingStage("email");
   }
 
   async function refreshPasskeyBalance(nextWallet: ConnectedWallet) {
@@ -618,35 +693,43 @@ function App() {
       setWalletMenuOpen(false);
       setNotice(`Passkey wallet created on Stellar Testnet: ${created.address}`);
       void refreshPasskeyBalance(created);
-      // Mandatory next step: email recovery backup before "success".
-      startRecoveryStep(created);
+      // Next step: email verification (step 2) before recovery setup.
+      startEmailStep(created);
     } catch (error) {
       setWalletError(passkeyErrorMessage(error));
       setOnboardingStage("intro");
     } finally { setWalletBusy(false); }
   }
 
-  /** After a passkey connect, recovery is mandatory when not yet done. */
-  function finishPasskeyConnect(connected: ConnectedWallet) {
+  /** After a passkey connect, route through email verification unless
+   * the server confirms the wallet is verified and set up already. */
+  async function finishPasskeyConnect(connected: ConnectedWallet) {
     setWallet(connected);
     setWalletMenuOpen(false);
     setNotice(`Passkey wallet connected: ${connected.address}`);
     void refreshPasskeyBalance(connected);
-    if (hasCompletedRecovery(connected.address)) {
-      setRecoveryRecord(getRecoveryRecord(connected.address));
-      setOnboardingStage("success");
-      setOnboardingOpen(false);
-    } else {
-      startRecoveryStep(connected);
-      setOnboardingOpen(true);
+    const record = getRecoveryRecord(connected.address);
+    setRecoveryRecord(record);
+    try {
+      const status = await fetchVerificationStatus(connected.address);
+      if (status.verified && record?.recoverySetupDone) {
+        setEmailVerified(true);
+        setVerifiedEmail(status.email ?? record?.email ?? "");
+        setOnboardingStage("success");
+        setOnboardingOpen(false);
+        return;
+      }
+    } catch {
+      // Status unreachable: route through the flow, never trust local only.
     }
+    await routeRestoredWallet(connected);
   }
 
   async function handleConnectPasskey() {
     setWalletBusy(true); setWalletError(""); setOnboardingStage("connecting"); setPasskeyCandidates([]);
     try {
       const connected = await connectPasskeyWallet();
-      finishPasskeyConnect(connected);
+      await finishPasskeyConnect(connected);
     } catch (error) {
       if (error instanceof PasskeyAmbiguousError && error.candidates.length) {
         setPasskeyCandidates(error.candidates);
@@ -663,61 +746,97 @@ function App() {
     setWalletBusy(true); setWalletError(""); setOnboardingStage("connecting");
     try {
       const connected = await connectPasskeyWalletToContract(contractId);
-      finishPasskeyConnect(connected);
+      await finishPasskeyConnect(connected);
     } catch (error) {
       setWalletError(passkeyErrorMessage(error));
       setOnboardingStage("select");
     } finally { setWalletBusy(false); }
   }
 
-  /**
-   * Mandatory recovery step. "Email my recovery details" opens the
-   * user's own mail app (VAULTORA sends nothing itself); "Copy recovery
-   * details" copies the same text. Either action arms the confirmation
-   * control, which is what actually records the backup.
-   */
-  function handleRecoveryAction(method: RecoveryMethod) {
-    if (!wallet || wallet.kind !== "passkey") return;
+  /** Send a verification code to the entered email (step 2 → step 3). */
+  async function handleSendVerificationCode() {
+    if (!wallet || wallet.kind !== "passkey" || verificationBusy) return;
     const validation = validateRecoveryEmail(recoveryEmail);
     if (validation) { setRecoveryError(validation); return; }
     setRecoveryError("");
-    if (method === "mailto") {
-      openRecoveryMailto(recoveryEmail, wallet.address);
-      setRecoveryAction("mailto");
-      setRecoveryActionMessage("Your mail app should have opened with the recovery details pre-filled. Send the email to yourself, then confirm below.");
-    } else {
-      const text = buildRecoveryEmailBody({ contractId: wallet.address, email: recoveryEmail });
-      if (!navigator.clipboard?.writeText) {
-        setRecoveryError("Copying is not available in this browser. Use the email option instead.");
-        return;
-      }
-      void navigator.clipboard.writeText(text).then(() => {
-        setRecoveryAction("copy");
-        setRecoveryActionMessage("Recovery details copied. Paste them somewhere safe, then confirm below.");
-      }).catch(() => {
-        setRecoveryError("The recovery details could not be copied. Select the text manually or use the email option instead.");
-      });
+    setVerificationBusy(true);
+    try {
+      const result = await requestCode(wallet.address, recoveryEmail);
+      setVerification(result);
+      setRecoveryEmail(result.email);
+      setOtpCode("");
+      setOnboardingStage("verify");
+    } catch (error) {
+      // A 503 email_not_configured shows the server message plainly
+      // and does not advance — same as any other send failure.
+      setRecoveryError(error instanceof EmailOtpError ? error.message : passkeyErrorMessage(error));
+    } finally {
+      setVerificationBusy(false);
     }
   }
 
-  /** Records the backup once the user confirms they sent/saved it. */
-  function handleRecoveryConfirm() {
-    if (!wallet || wallet.kind !== "passkey" || !recoveryAction) return;
-    const validation = validateRecoveryEmail(recoveryEmail);
-    if (validation) { setRecoveryError(validation); return; }
+  /** Resend a fresh code (invalidates the previous one server-side). */
+  async function handleResendVerificationCode() {
+    if (!wallet || wallet.kind !== "passkey" || resendBusy) return;
+    setRecoveryError("");
+    setResendBusy(true);
     try {
-      const record = recordRecoveryEmail(wallet.address, recoveryEmail, recoveryAction);
-      setRecoveryRecord(record);
-      setRecoveryActionMessage("Recovery email recorded. Add a backup passkey below, or continue to VAULTORA.");
+      const result = await resendCode(wallet.address, recoveryEmail);
+      setVerification(result);
+      setOtpCode("");
     } catch (error) {
-      setRecoveryError(error instanceof Error ? error.message : "The recovery email could not be recorded.");
+      setRecoveryError(error instanceof EmailOtpError ? error.message : passkeyErrorMessage(error));
+    } finally {
+      setResendBusy(false);
     }
+  }
+
+  /** Verify the 6-digit code, then advance to recovery setup (step 5). */
+  async function handleVerifyCode() {
+    if (!wallet || wallet.kind !== "passkey" || verificationBusy) return;
+    const code = normalizeCode(otpCode);
+    if (!isCompleteCode(code)) {
+      setRecoveryError("Enter the 6-digit code sent to your email.");
+      return;
+    }
+    setRecoveryError("");
+    setVerificationBusy(true);
+    try {
+      const result = await verifyCode(wallet.address, recoveryEmail, code);
+      const record = recordEmailVerified(wallet.address, result.email, result.verifiedAt);
+      setRecoveryRecord(record);
+      setEmailVerified(true);
+      setVerifiedEmail(result.email);
+      setOtpCode("");
+      setOnboardingStage("recovery");
+    } catch (error) {
+      if (error instanceof EmailOtpError) {
+        const attempts = error.attemptsRemaining;
+        setRecoveryError(
+          attempts !== undefined && attempts > 0
+            ? `${error.message} ${attempts} ${attempts === 1 ? "attempt" : "attempts"} remaining.`
+            : error.message,
+        );
+      } else {
+        setRecoveryError(passkeyErrorMessage(error));
+      }
+    } finally {
+      setVerificationBusy(false);
+    }
+  }
+
+  /** Back to the email stage from the verify stage; clears the code. */
+  function handleChangeEmail() {
+    setOtpCode("");
+    setVerification(null);
+    setRecoveryError("");
+    setOnboardingStage("email");
   }
 
   /** Enroll a second passkey on the smart account (the real backup). */
   async function handleAddBackupPasskey() {
     if (!wallet || wallet.kind !== "passkey" || backupBusy) return;
-    const email = recoveryRecord?.email ?? recoveryEmail;
+    const email = verifiedEmail || recoveryRecord?.email || recoveryEmail;
     setBackupBusy(true); setRecoveryError(""); setBackupMessage("");
     try {
       const { credentialId, hash } = await addBackupPasskey(email);
@@ -731,10 +850,19 @@ function App() {
     } finally { setBackupBusy(false); }
   }
 
-  /** Continue is only possible once recovery has been recorded. */
+  /** Continue is only possible once the email is verified server-side. */
   function handleRecoveryContinue() {
-    if (!wallet || !recoveryRecord) return;
+    if (!wallet || !emailVerified) return;
+    const record = markRecoverySetupDone(wallet.address);
+    if (record) setRecoveryRecord(record);
     setOnboardingStage("success");
+  }
+
+  /** Re-open the verification flow from Settings for a connected wallet. */
+  function openEmailVerification() {
+    if (!wallet || wallet.kind !== "passkey") return;
+    startEmailStep(wallet);
+    setOnboardingOpen(true);
   }
 
   async function handleDisconnect() {
@@ -1253,10 +1381,13 @@ function App() {
       case "security-activity": return renderActivity();
       case "shared-with-me": return <UnavailablePage icon="share" title="Sharing is not enabled" text="This Phase 1 vault has no document-sharing service. Your files remain private on this device." />;
       case "notes": return <UnavailablePage icon="note" title="Notes are not enabled" text="This Phase 1 build stores encrypted documents, project spaces, and saved links. Notes are not available yet." />;
-      case "settings": return <SettingsPage storageEstimate={storageEstimate} wallet={wallet} recoveryRecord={recoveryRecord} onLock={lockVault} onDisconnect={() => void handleDisconnect()} onRequestFaucet={() => void handleFaucet()} faucetBusy={faucetBusy} faucetMessage={faucetMessage} cloudControls={renderCloudControls("settings")} />;
+      case "settings": return <SettingsPage storageEstimate={storageEstimate} wallet={wallet} recoveryRecord={recoveryRecord} emailVerified={emailVerified || Boolean(recoveryRecord?.emailVerified)} verifiedEmail={verifiedEmail || recoveryRecord?.email} onLock={lockVault} onDisconnect={() => void handleDisconnect()} onRequestFaucet={() => void handleFaucet()} faucetBusy={faucetBusy} faucetMessage={faucetMessage} onAddBackupPasskey={() => void handleAddBackupPasskey()} backupBusy={backupBusy} backupMessage={backupMessage} onVerifyEmail={openEmailVerification} cloudControls={renderCloudControls("settings")} />;
       default: return renderOverview();
     }
   };
+
+  // Relay (QoreChain) is a separate surface from the Stellar vault.
+  if (relayOpen) return <RelayApp />;
 
   if (!session) return <AccessScreen mode={accessMode} busy={accessBusy} error={accessError} onSubmit={(passphrase, confirmation) => void handleAccess(passphrase, confirmation)} cloudControls={renderCloudControls("access")} onCancelRestore={() => setAccessMode("setup")} />;
 
@@ -1291,7 +1422,7 @@ function App() {
                   <div className="wallet-menu-head"><span className="wallet-menu-provider">{wallet.provider}</span><span className="wallet-menu-badge"><span className="network-dot" />TESTNET</span></div>
                   <code className="wallet-menu-address">{wallet.address}</code>
                   <div className="wallet-menu-balance">{wallet.kind === "passkey" ? balanceBusy ? "Checking balance…" : wallet.balance ? `${wallet.balance} XLM` : "Balance unavailable" : "Balance shown in your wallet"}</div>
-                  {wallet.kind === "passkey" && <div className="wallet-menu-balance">{recoveryRecord ? `Recovery email: ${recoveryRecord.email}${recoveryRecord.backupPasskeyAdded ? " · Backup passkey added" : " · No backup passkey yet"}` : "No recovery email recorded yet"}</div>}
+                  {wallet.kind === "passkey" && <div className="wallet-menu-balance">{emailVerified || recoveryRecord?.emailVerified ? `Email verified: ${verifiedEmail || recoveryRecord?.email}${recoveryRecord?.backupPasskeyAdded ? " · Backup passkey added" : " · No backup passkey yet"}` : "Email not verified yet"}</div>}
                   <button role="menuitem" className="wallet-menu-item" onClick={() => void handleCopyAddress()}><Icon name="file" size={16} /><span><strong>{copiedAddress ? "Address copied" : "Copy address"}</strong></span></button>
                   <a role="menuitem" className="wallet-menu-item" href={explorerAccountUrl(wallet.address)} target="_blank" rel="noreferrer"><Icon name="external" size={16} /><span><strong>View on Stellar Explorer</strong></span></a>
                   {wallet.kind === "passkey" && <button role="menuitem" className="wallet-menu-item" onClick={() => void handleFaucet()} disabled={faucetBusy}><Icon name="plus" size={16} /><span><strong>{faucetBusy ? "Requesting…" : "Request Testnet XLM"}</strong><small>Get free Testnet XLM to test your account</small></span></button>}
@@ -1320,8 +1451,8 @@ function App() {
         {modal === "workspace" ? <form onSubmit={(event) => void submitWorkspace(event)}><label className="field-label" htmlFor="space-name">Name</label><input id="space-name" value={workspaceName} onChange={(event) => setWorkspaceName(event.currentTarget.value)} maxLength={80} required autoFocus /><label className="field-label" htmlFor="space-description">Description</label><textarea id="space-description" value={workspaceDescription} onChange={(event) => setWorkspaceDescription(event.currentTarget.value)} maxLength={240} rows={3} /><label className="field-label" htmlFor="space-icon">Identifier</label><select id="space-icon" value={workspaceIcon} onChange={(event) => setWorkspaceIcon(event.currentTarget.value)}><option value="folder">Folder</option><option value="work">Work</option><option value="personal">Personal</option><option value="archive">Archive</option></select><div className="dialog-actions"><button type="button" className="button button-secondary" onClick={() => setModal(null)}>Cancel</button><button className="button button-primary">{editingWorkspace ? "Save changes" : "Create space"}</button></div></form> : <form onSubmit={(event) => void submitLink(event)}><label className="field-label" htmlFor="link-title">Title</label><input id="link-title" value={linkTitle} onChange={(event) => setLinkTitle(event.currentTarget.value)} maxLength={120} required autoFocus /><label className="field-label" htmlFor="link-url">URL</label><input id="link-url" type="url" inputMode="url" value={linkUrl} onChange={(event) => setLinkUrl(event.currentTarget.value)} placeholder="https://example.com" required /><small className="field-hint">Only http and https addresses are accepted.</small><label className="field-label" htmlFor="link-description">Description</label><textarea id="link-description" value={linkDescription} onChange={(event) => setLinkDescription(event.currentTarget.value)} maxLength={500} rows={3} /><div className="field-row"><label><span className="field-label">Category</span><input value={linkCategory} onChange={(event) => setLinkCategory(event.currentTarget.value)} maxLength={40} /></label><label><span className="field-label">Tags</span><input value={linkTags} onChange={(event) => setLinkTags(event.currentTarget.value)} placeholder="comma separated" /></label></div><div className="dialog-actions"><button type="button" className="button button-secondary" onClick={() => setModal(null)}>Cancel</button><button className="button button-primary">{editingLink ? "Save changes" : "Save link"}</button></div></form>}
       </section></div>}
 
-      {onboardingOpen && <div className="modal-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !walletBusy && onboardingStage !== "recovery") setOnboardingOpen(false); }}><section className="form-dialog onboarding-dialog" role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
-        <div className="dialog-heading"><div><span className="section-kicker">STELLAR TESTNET · PASSKEY WALLET</span><h2 id="onboarding-title">Your vault starts here.</h2></div><button className="icon-button" onClick={() => setOnboardingOpen(false)} aria-label="Close wallet onboarding" disabled={walletBusy || onboardingStage === "recovery"}><Icon name="close" size={18} /></button></div>
+      {onboardingOpen && <div className="modal-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !walletBusy && !["email", "verify", "recovery"].includes(onboardingStage)) setOnboardingOpen(false); }}><section className="form-dialog onboarding-dialog" role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
+        <div className="dialog-heading"><div><span className="section-kicker">STELLAR TESTNET · PASSKEY WALLET</span><h2 id="onboarding-title">Your vault starts here.</h2></div><button className="icon-button" onClick={() => setOnboardingOpen(false)} aria-label="Close wallet onboarding" disabled={walletBusy || ["email", "verify", "recovery"].includes(onboardingStage)}><Icon name="close" size={18} /></button></div>
         {onboardingStage === "intro" && <>
           <p className="panel-copy">Create a real Stellar smart-account wallet secured by your device passkey — fingerprint, Face ID, or screen lock. No browser extension to install, and no seed phrase to copy or save.</p>
           <label className="field-label" htmlFor="passkey-display-name">Display name (optional)</label>
@@ -1337,36 +1468,46 @@ function App() {
           {passkeyCandidates.map((candidate) => <button key={candidate} className="button button-secondary full-button onboarding-candidate" onClick={() => void handleConnectPasskeyCandidate(candidate)} disabled={walletBusy}><Icon name="wallet" size={16} />{shortAddress(candidate)}</button>)}
           {walletError && <div role="alert" className="form-error"><Icon name="alert" size={16} />{walletError}</div>}
         </>}
+        {(onboardingStage === "email" || onboardingStage === "verify") && wallet && <>
+          <Brand />
+          <EmailVerificationPanel
+            stage={onboardingStage}
+            email={recoveryEmail}
+            onEmailChange={(value) => { setRecoveryEmail(value); setRecoveryError(""); }}
+            onSend={() => void handleSendVerificationCode()}
+            onVerify={() => void handleVerifyCode()}
+            onResend={() => void handleResendVerificationCode()}
+            onChangeEmail={handleChangeEmail}
+            code={otpCode}
+            onCodeChange={(value) => { setOtpCode(normalizeCode(value)); setRecoveryError(""); }}
+            busy={verificationBusy}
+            resendBusy={resendBusy}
+            error={recoveryError}
+            sentAt={verification?.sentAt}
+            expiresAt={verification?.expiresAt}
+            resendAvailableAt={verification?.resendAvailableAt}
+            verifiedEmail={emailVerified ? verifiedEmail : null}
+            walletAddress={wallet.address}
+            onCopyAddress={() => void handleCopyAddress()}
+            addressCopied={copiedAddress}
+          />
+        </>}
         {onboardingStage === "recovery" && wallet && <>
-          <h3>Back up your wallet — required</h3>
-          <p className="panel-copy">Your passkey lives on this device only. Add a recovery email so you have your wallet address and the steps to add a backup passkey — before you lose this device.</p>
-          <div className="inline-notice" role="note"><Icon name="alert" size={16} /><span>{RECOVERY_WARNING} This email holds no key or seed phrase, and VAULTORA never sends wallet recovery emails from a server — it opens your own mail app.</span></div>
-          <p className="panel-copy">Wallet address<br /><code>{wallet.address}</code></p>
-          <label className="field-label" htmlFor="passkey-recovery-email">Recovery email</label>
-          <input id="passkey-recovery-email" type="email" autoComplete="email" value={recoveryEmail} onChange={(event) => { setRecoveryEmail(event.currentTarget.value); setRecoveryError(""); }} placeholder="you@example.com" maxLength={254} />
+          <Brand />
+          <RecoverySetupPanel
+            backupPasskeyAdded={Boolean(recoveryRecord?.backupPasskeyAdded)}
+            backupBusy={backupBusy}
+            onAddBackupPasskey={() => void handleAddBackupPasskey()}
+            onContinue={handleRecoveryContinue}
+            emailVerified={emailVerified}
+            verifiedEmail={verifiedEmail || recoveryRecord?.email}
+            backupMessage={backupMessage}
+          />
           {recoveryError && <div role="alert" className="form-error"><Icon name="alert" size={16} />{recoveryError}</div>}
-          <div className="dialog-actions onboarding-actions">
-            <button className="button button-secondary" onClick={() => handleRecoveryAction("mailto")} disabled={walletBusy}>Email my recovery details</button>
-            <button className="button button-secondary" onClick={() => handleRecoveryAction("copy")} disabled={walletBusy}>Copy recovery details</button>
-          </div>
-          {recoveryActionMessage && <p className="cloud-feedback" role="status">{recoveryActionMessage}</p>}
-          <div className="dialog-actions onboarding-actions">
-            <button className="button button-primary" onClick={() => handleRecoveryConfirm()} disabled={!recoveryAction || walletBusy}>I&apos;ve sent / saved my recovery email</button>
-          </div>
-          {recoveryRecord && <>
-            <p className="cloud-feedback" role="status">Recovery email recorded: {recoveryRecord.email}{recoveryRecord.backupPasskeyAdded ? " · Backup passkey added" : ""}</p>
-            <div className="dialog-actions onboarding-actions">
-              <button className="button button-secondary" onClick={() => void handleAddBackupPasskey()} disabled={backupBusy || recoveryRecord.backupPasskeyAdded}><Icon name="wallet" size={16} />{backupBusy ? "Adding backup passkey…" : recoveryRecord.backupPasskeyAdded ? "Backup passkey added" : "Add a backup passkey (recommended)"}</button>
-            </div>
-            {backupMessage && <p className="cloud-feedback" role="status">{backupMessage}</p>}
-          </>}
-          <div className="dialog-actions onboarding-actions">
-            <button className="button button-primary" onClick={() => handleRecoveryContinue()} disabled={!recoveryRecord}>Continue to VAULTORA</button>
-          </div>
-          <p className="fine-print">You cannot skip this step. The backup passkey is optional but recommended: approve the passkey prompt on a second device and it can connect this wallet on its own.</p>
+          <WalletDetails address={wallet.address} passkeyStatus="Created on this device" copied={copiedAddress} onCopyAddress={() => void handleCopyAddress()} />
         </>}
         {onboardingStage === "success" && wallet && <>
-          <div className="onboarding-success" role="status"><span className="onboarding-check"><Icon name="check" size={20} /></span><div><strong>Wallet ready on Stellar Testnet</strong><code>{wallet.address}</code><small>{wallet.provider}{wallet.balance ? ` · Balance: ${wallet.balance} XLM` : ""}</small>{recoveryRecord && <small>Recovery email: {recoveryRecord.email}{recoveryRecord.backupPasskeyAdded ? " · Backup passkey added" : " · No backup passkey yet"}</small>}</div></div>
+          <div className="onboarding-success" role="status"><span className="onboarding-check"><Icon name="check" size={20} /></span><div><strong>Wallet ready on Stellar Testnet</strong><code>{wallet.address}</code><small>{wallet.provider}{wallet.balance ? ` · Balance: ${wallet.balance} XLM` : ""}</small>{(emailVerified || recoveryRecord?.emailVerified) && <small>Email verified: {verifiedEmail || recoveryRecord?.email}</small>}{recoveryRecord && <small>{recoveryRecord.backupPasskeyAdded ? "Backup passkey added" : "No backup passkey yet"}</small>}</div></div>
           {faucetMessage && <p className="cloud-feedback" role="status">{faucetMessage}</p>}
           <div className="dialog-actions onboarding-actions"><button className="button button-secondary" onClick={() => void handleFaucet()} disabled={faucetBusy || wallet.kind !== "passkey"}><Icon name="plus" size={16} />{faucetBusy ? "Requesting…" : "Request Testnet XLM"}</button><button className="button button-primary" onClick={() => setOnboardingOpen(false)}>Continue to VAULTORA</button></div>
           <p className="fine-print">Get free Testnet XLM to test your VAULTORA account and Stellar transactions. Testnet XLM has no real monetary value.</p>
@@ -1462,13 +1603,15 @@ function CloudSyncPanel({
   </section>;
 }
 
-function SettingsPage({ storageEstimate, wallet, recoveryRecord, onLock, onDisconnect, onRequestFaucet, faucetBusy, faucetMessage, cloudControls }: { storageEstimate: Promise<{ usage: number; quota: number }>; wallet: ConnectedWallet | null; recoveryRecord: RecoveryRecord | null; onLock: () => void; onDisconnect: () => void; onRequestFaucet: () => void; faucetBusy: boolean; faucetMessage: string; cloudControls: ReactNode }) {
+function SettingsPage({ storageEstimate, wallet, recoveryRecord, emailVerified, verifiedEmail, onLock, onDisconnect, onRequestFaucet, faucetBusy, faucetMessage, onAddBackupPasskey, backupBusy, backupMessage, onVerifyEmail, cloudControls }: { storageEstimate: Promise<{ usage: number; quota: number }>; wallet: ConnectedWallet | null; recoveryRecord: RecoveryRecord | null; emailVerified: boolean; verifiedEmail?: string | null; onLock: () => void; onDisconnect: () => void; onRequestFaucet: () => void; faucetBusy: boolean; faucetMessage: string; onAddBackupPasskey: () => void; backupBusy: boolean; backupMessage: string; onVerifyEmail: () => void; cloudControls: ReactNode }) {
   const [estimate, setEstimate] = useState<{ usage: number; quota: number } | null>(null);
   useEffect(() => { let alive = true; void storageEstimate.then((value) => { if (alive) setEstimate(value); }).catch(() => undefined); return () => { alive = false; }; }, [storageEstimate]);
   return <><PageIntro eyebrow="PREFERENCES" title="Settings" description="Your vault is encrypted in this browser. The passphrase is not stored." />
     <div className="settings-grid"><section className="panel settings-card"><span className="section-kicker">LOCAL VAULT</span><h2>Storage and encryption</h2><StatusRow icon="lock" title="Encryption" status="AES-256-GCM with passphrase-wrapped document keys" state="good" /><StatusRow icon="lock" title="Session lock" status="Manual or after 15 minutes without activity." state="good" /><StatusRow icon="network" title="Storage" status="Encrypted in this browser; cloud availability is shown below." state="neutral" /><div className="settings-data">Browser storage used<strong>{estimate ? formatBytes(estimate.usage) : "Checking…"}</strong></div>{estimate?.quota ? <small className="field-hint">Browser quota estimate: {formatBytes(estimate.quota)}. This varies by device and browser.</small> : null}<button className="button button-secondary" onClick={onLock}><Icon name="lock" size={16} />Lock vault</button></section>
     {cloudControls}
-    <section className="panel settings-card"><span className="section-kicker">STELLAR TESTNET</span><h2>Wallet connection</h2><StatusRow icon="wallet" title={wallet ? wallet.provider : "Stellar wallet"} status={wallet ? shortAddress(wallet.address) : "Not connected"} state={wallet ? "good" : "neutral"} />{wallet?.kind === "passkey" && <StatusRow icon="network" title="Balance" status={wallet.balance ? `${wallet.balance} XLM` : "Balance unavailable"} state="neutral" />}{wallet?.kind === "passkey" && <StatusRow icon="lock" title="Recovery email" status={recoveryRecord ? `${recoveryRecord.email}${recoveryRecord.backupPasskeyAdded ? " · Backup passkey added" : " · No backup passkey yet"}` : "Not recorded — required after connecting"} state={recoveryRecord ? "good" : "warning"} />}{wallet && <button className="button button-secondary" onClick={onDisconnect}><Icon name="wallet" size={16} />Disconnect wallet</button>}{wallet?.kind === "passkey" && <><button className="button button-secondary" onClick={onRequestFaucet} disabled={faucetBusy}><Icon name="plus" size={16} />{faucetBusy ? "Requesting…" : "Request Testnet XLM"}</button>{faucetMessage && <p className="cloud-feedback" role="status">{faucetMessage}</p>}<p className="panel-copy">This is a Testnet smart account secured by your device passkey. Email alone cannot restore it — add a backup passkey before losing this device; a passkey is not a vault-passphrase recovery method. See docs/PASSKEY_WALLET.md.</p></>}<p className="panel-copy">Registration requires wallet approval. VAULTORA does not store wallet secret keys or passkey private material.</p></section></div>
+    <section className="panel settings-card"><span className="section-kicker">STELLAR TESTNET</span><h2>Wallet connection</h2><StatusRow icon="wallet" title={wallet ? wallet.provider : "Stellar wallet"} status={wallet ? shortAddress(wallet.address) : "Not connected"} state={wallet ? "good" : "neutral"} />{wallet?.kind === "passkey" && <StatusRow icon="network" title="Balance" status={wallet.balance ? `${wallet.balance} XLM` : "Balance unavailable"} state="neutral" />}{wallet?.kind === "passkey" && <StatusRow icon="shield" title="Email verification" status={emailVerified ? `Verified: ${verifiedEmail ?? recoveryRecord?.email ?? ""}${recoveryRecord?.backupPasskeyAdded ? " · Backup passkey added" : " · No backup passkey yet"}` : "Not verified — required after connecting"} state={emailVerified ? "good" : "warning"} />}{wallet?.kind === "passkey" && !emailVerified && <button className="button button-secondary" onClick={onVerifyEmail}><Icon name="shield" size={16} />Verify email</button>}{wallet && <button className="button button-secondary" onClick={onDisconnect}><Icon name="wallet" size={16} />Disconnect wallet</button>}{wallet?.kind === "passkey" && <><button className="button button-secondary" onClick={onRequestFaucet} disabled={faucetBusy}><Icon name="plus" size={16} />{faucetBusy ? "Requesting…" : "Request Testnet XLM"}</button>{faucetMessage && <p className="cloud-feedback" role="status">{faucetMessage}</p>}<p className="panel-copy">This is a Testnet smart account secured by your device passkey. Email alone cannot restore it — add a backup passkey before losing this device; a passkey is not a vault-passphrase recovery method. See docs/PASSKEY_WALLET.md.</p></>}<p className="panel-copy">Registration requires wallet approval. VAULTORA does not store wallet secret keys or passkey private material.</p></section>
+    {wallet?.kind === "passkey" && <section className="panel settings-card"><span className="section-kicker">SECURITY SETTINGS</span><h2>Recovery</h2><p className="panel-copy">Your email proves you own this account — it cannot restore a lost passkey. If you lose your only passkey and never added a backup passkey, the account is unrecoverable.</p><button className="button button-secondary" onClick={onAddBackupPasskey} disabled={backupBusy || Boolean(recoveryRecord?.backupPasskeyAdded)}><Icon name="wallet" size={16} />{backupBusy ? "Adding backup passkey…" : recoveryRecord?.backupPasskeyAdded ? "Backup passkey added" : "Add a backup passkey"}</button>{backupMessage && <p className="cloud-feedback" role="status">{backupMessage}</p>}<p className="panel-copy">A backup passkey on a second device can connect this wallet on its own — it is the real backup. There is no recovery kit for this wallet: it has no exportable key material.</p><p className="panel-copy">Guardian recovery is a planned protocol described in docs/RECOVERY_DESIGN.md and is not available yet.</p></section>}
+    </div>
   </>;
 }
 

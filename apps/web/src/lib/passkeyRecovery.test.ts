@@ -1,14 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   RECOVERY_STORAGE_KEY,
-  buildRecoveryEmailBody,
-  buildRecoveryLink,
-  buildRecoveryMailto,
   getRecoveryRecord,
   hasCompletedRecovery,
-  openRecoveryMailto,
+  markRecoverySetupDone,
   recordBackupPasskey,
-  recordRecoveryEmail,
+  recordEmailVerified,
   validateRecoveryEmail,
   type RecoveryStorage,
 } from "./passkeyRecovery";
@@ -39,66 +36,63 @@ describe("recovery email validation", () => {
   });
 });
 
-describe("recovery link and email text", () => {
-  it("builds a link back to VAULTORA carrying the contract address", () => {
-    const link = buildRecoveryLink(contractId, "https://vaultora-flax.vercel.app");
-    expect(link).toBe(`https://vaultora-flax.vercel.app/?recovery=${contractId}#overview`);
-  });
-
-  it("includes the contract address and the no-restore warning in the body", () => {
-    const body = buildRecoveryEmailBody({
-      contractId,
-      email: "you@example.com",
-      origin: "https://vaultora-flax.vercel.app",
-    });
-    expect(body).toContain(contractId);
-    expect(body).toContain("https://vaultora-flax.vercel.app/?recovery=");
-    expect(body).toMatch(/cannot restore/i);
-    expect(body).toMatch(/backup passkey/i);
-    expect(body).toMatch(/holds no key/i);
-  });
-
-  it("builds a mailto link addressed to the recovery email", () => {
-    const mailto = buildRecoveryMailto("you@example.com", contractId, "https://example.test");
-    expect(mailto.startsWith("mailto:you%40example.com?")).toBe(true);
-    expect(decodeURIComponent(mailto)).toContain(contractId);
-    expect(decodeURIComponent(mailto)).toContain("cannot restore");
-  });
-
-  it("opens the mailto link through the injected opener and returns it", () => {
-    const opened: string[] = [];
-    const url = openRecoveryMailto("you@example.com", contractId, "https://example.test", (u) => {
-      opened.push(u);
-    });
-    expect(opened).toEqual([url]);
-    expect(url.startsWith("mailto:")).toBe(true);
-  });
-});
-
-describe("recovery storage", () => {
-  it("records an email and reports recovery as complete", () => {
+describe("verified recovery storage", () => {
+  it("records a server-confirmed verification and reports recovery as complete", () => {
     const storage = memoryStorage();
     expect(hasCompletedRecovery(contractId, storage)).toBe(false);
-    const record = recordRecoveryEmail(contractId, "you@example.com", "mailto", storage);
+    const record = recordEmailVerified(contractId, "you@example.com", "2026-11-29T12:02:00.000Z", storage);
     expect(record.email).toBe("you@example.com");
-    expect(record.method).toBe("mailto");
+    expect(record.emailVerified).toBe(true);
+    expect(record.emailVerifiedAt).toBe("2026-11-29T12:02:00.000Z");
+    expect(record.recoverySetupDone).toBe(false);
     expect(record.backupPasskeyAdded).toBe(false);
-    expect(record.sentAt).toBeTruthy();
     expect(hasCompletedRecovery(contractId, storage)).toBe(true);
     expect(getRecoveryRecord(contractId, storage)?.email).toBe("you@example.com");
+  });
+
+  it("does not count an unverified record as complete", () => {
+    const storage = memoryStorage();
+    // A record seeded by an older build (or written without the flag)
+    // must not satisfy hasCompletedRecovery.
+    storage.setItem(
+      RECOVERY_STORAGE_KEY,
+      JSON.stringify({
+        [contractId]: {
+          contractId,
+          email: "you@example.com",
+          sentAt: "2026-11-27T00:00:00.000Z",
+          emailVerified: false,
+          recoverySetupDone: false,
+          backupPasskeyAdded: false,
+        },
+      }),
+    );
+    expect(hasCompletedRecovery(contractId, storage)).toBe(false);
+    expect(getRecoveryRecord(contractId, storage)?.emailVerified).toBe(false);
+  });
+
+  it("marks recovery setup done only for an existing record", () => {
+    const storage = memoryStorage();
+    expect(markRecoverySetupDone(contractId, storage)).toBeNull();
+    recordEmailVerified(contractId, "you@example.com", undefined, storage);
+    const done = markRecoverySetupDone(contractId, storage);
+    expect(done?.recoverySetupDone).toBe(true);
+    expect(done?.completedAt).toBeTruthy();
+    expect(done?.emailVerified).toBe(true);
+    expect(hasCompletedRecovery(contractId, storage)).toBe(true);
   });
 
   it("keeps records per contract address", () => {
     const storage = memoryStorage();
     const other = "C" + "D".repeat(55);
-    recordRecoveryEmail(contractId, "you@example.com", "copy", storage);
+    recordEmailVerified(contractId, "you@example.com", undefined, storage);
     expect(hasCompletedRecovery(other, storage)).toBe(false);
     expect(getRecoveryRecord(other, storage)).toBeNull();
   });
 
   it("records a backup passkey against the existing record", () => {
     const storage = memoryStorage();
-    recordRecoveryEmail(contractId, "you@example.com", "copy", storage);
+    recordEmailVerified(contractId, "you@example.com", undefined, storage);
     const record = recordBackupPasskey(contractId, "cred-backup", storage);
     expect(record?.backupPasskeyAdded).toBe(true);
     expect(record?.backupCredentialId).toBe("cred-backup");
@@ -114,7 +108,7 @@ describe("recovery storage", () => {
 
   it("rejects an invalid email instead of recording it", () => {
     const storage = memoryStorage();
-    expect(() => recordRecoveryEmail(contractId, "nope", "mailto", storage)).toThrow(/valid email/i);
+    expect(() => recordEmailVerified(contractId, "nope", undefined, storage)).toThrow(/valid email/i);
     expect(hasCompletedRecovery(contractId, storage)).toBe(false);
   });
 
@@ -129,7 +123,7 @@ describe("recovery storage", () => {
     };
     expect(getRecoveryRecord(contractId, failing)).toBeNull();
     expect(hasCompletedRecovery(contractId, failing)).toBe(false);
-    const record = recordRecoveryEmail(contractId, "you@example.com", "copy", failing);
+    const record = recordEmailVerified(contractId, "you@example.com", undefined, failing);
     expect(record.email).toBe("you@example.com");
   });
 

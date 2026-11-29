@@ -151,6 +151,27 @@ kbd { padding: 2px 5px; border: 1px solid rgba(204, 216, 221, .15); border-radiu
 .registry-wallet small { color: var(--muted); font-size: 10px; }
 .onboarding-dialog h2 { font-size: 24px; }
 .onboarding-actions { display: grid; gap: 8px; margin-top: 12px; }
+.onboarding-actions .button { width: 100%; min-width: 0; }
+.email-verification, .recovery-setup { display: grid; gap: 4px; min-width: 0; }
+.email-verification h3, .recovery-setup h3 { margin: 12px 0 0; color: #eef1f1; font-size: 20px; font-weight: 580; letter-spacing: -.4px; }
+.email-verification .panel-copy, .recovery-setup .panel-copy { overflow-wrap: anywhere; }
+.email-verification form { display: grid; gap: 8px; min-width: 0; }
+.email-input { width: 100%; font-size: 16px; }
+.otp-inputs { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; margin: 8px 0 4px; }
+.otp-box { width: 100%; min-width: 0; min-height: 48px; padding: 0; border: 1px solid var(--line-strong); border-radius: 8px; color: var(--text); background: #0c1116; text-align: center; font-size: 20px; font-weight: 600; }
+.wallet-details { min-width: 0; margin-top: 14px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: rgba(255, 255, 255, .018); }
+.wallet-details summary { cursor: pointer; color: #c6d0d3; font-size: 11px; font-weight: 620; }
+.wallet-details-list { display: grid; gap: 10px; margin: 12px 0 0; }
+.wallet-details-list > div { display: grid; gap: 4px; min-width: 0; }
+.wallet-details-list dt { color: #7e8c92; font-size: 9px; }
+.wallet-details-list dd { margin: 0; color: #cbd4d5; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.wallet-details-address { display: block; overflow-wrap: anywhere; color: #9bb9ac; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; line-height: 1.5; }
+.wallet-details-copy { min-height: 32px; margin-top: 6px; padding: 0 10px; font-size: 9px; }
+.recovery-options { display: grid; gap: 10px; margin-top: 8px; }
+.recovery-option { display: grid; gap: 6px; min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: rgba(255, 255, 255, .018); }
+.recovery-option h4 { margin: 0; color: #dce2e4; font-size: 12px; font-weight: 600; }
+.recovery-option .panel-copy { margin: 0; }
+.recovery-option .button { justify-self: start; max-width: 100%; }
 .onboarding-secondary { display: flex; flex-wrap: wrap; gap: 16px; margin-top: 12px; }
 .onboarding-progress { display: grid; gap: 12px; justify-items: start; padding: 12px 0 4px; color: var(--soft); font-size: 12px; line-height: 1.6; }
 .onboarding-success { display: flex; gap: 12px; align-items: flex-start; padding: 12px; border: 1px solid rgba(141, 214, 185, .2); border-radius: 10px; background: rgba(55, 111, 84, .12); }
@@ -452,18 +473,24 @@ kbd { padding: 2px 5px; border: 1px solid rgba(204, 216, 221, .15); border-radiu
   .access-shell { padding: 14px; }
   .access-card { padding: 25px 20px; }
   .access-card h1 { font-size: 26px; }
-  .app-header { height: auto; min-height: 94px; display: grid; grid-template-columns: 32px minmax(66px, 1fr) max-content 34px; grid-template-rows: 32px 36px; align-content: center; gap: 5px 6px; padding: 8px 12px; }
+  .app-header { height: auto; min-height: 94px; display: grid; grid-template-columns: 32px minmax(0, 1fr) max-content max-content; grid-template-rows: 32px 36px; align-content: center; gap: 5px 6px; padding: 8px 12px; }
   .mobile-menu { grid-column: 1; grid-row: 1; width: 32px; height: 32px; }
-  .mobile-wordmark { display: flex; grid-column: 2; grid-row: 1; }
+  .mobile-wordmark { display: flex; grid-column: 2; grid-row: 1; min-width: 0; }
   .header-title { grid-column: 2; grid-row: 2; min-width: 0; }
   .header-title h1 { overflow: hidden; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
   .header-workspace { display: flex; grid-column: 3; grid-row: 2; max-width: 154px; margin: 0; padding: 6px; gap: 4px; }
   .header-workspace select { max-width: 120px; font-size: 9px; }
   .header-workspace > svg:first-child { width: 14px; }
-  .header-search { grid-column: 4; grid-row: 2; min-height: 34px; width: 34px; min-width: 34px; }
+  .header-search { grid-column: 4; grid-row: 2; justify-self: end; min-height: 34px; width: 34px; min-width: 34px; }
   .header-testnet { grid-column: 3; grid-row: 1; justify-self: end; gap: 5px; min-height: 28px; padding: 6px; font-size: 7px; }
   .header-testnet .network-dot { width: 5px; height: 5px; }
-  .header-wallet { grid-column: 4; grid-row: 1; justify-self: end; min-height: 34px; max-width: 104px; padding: 0 7px; }
+  /* The grid item in column 4 is .wallet-menu-wrap, not the button inside
+     it: column 4 is max-content so the wrap sizes to the button, and the
+     button keeps its own max-width + ellipsis. (Before this fix the
+     column was 34px wide while the button needs ~83px, which overflowed
+     the header and expanded the layout viewport at 360/390px.) */
+  .wallet-menu-wrap { grid-column: 4; grid-row: 1; justify-self: end; min-width: 0; }
+  .header-wallet { min-height: 34px; max-width: 104px; padding: 0 7px; }
   .header-wallet span { overflow: hidden; font-size: 8px; text-overflow: ellipsis; white-space: nowrap; }
   .header-wallet svg { flex: 0 0 auto; width: 14px; }
   .page-content { padding: 22px 14px calc(106px + env(safe-area-inset-bottom)); }
@@ -535,6 +562,21 @@ kbd { padding: 2px 5px; border: 1px solid rgba(204, 216, 221, .15); border-radiu
   .command-dialog, .form-dialog { width: 100%; max-height: 88vh; overflow-y: auto; border-radius: 14px 14px 0 0; }
   .command-dialog { padding-bottom: 5px; }
   .form-dialog { padding: 17px; }
+  .form-dialog, .form-dialog * { min-width: 0; }
+  .form-dialog h2 { overflow-wrap: anywhere; }
+  .form-dialog input, .form-dialog textarea, .form-dialog select { width: 100%; font-size: 16px; }
+  .onboarding-dialog { padding-bottom: calc(17px + env(safe-area-inset-bottom)); }
+  .onboarding-actions { grid-template-columns: 1fr; }
+  .onboarding-actions .button { min-height: 48px; white-space: normal; line-height: 1.4; }
+  .onboarding-secondary { flex-direction: column; align-items: stretch; gap: 8px; }
+  .onboarding-secondary .text-link { justify-content: center; min-height: 44px; }
+  .onboarding-success { min-width: 0; }
+  .onboarding-success code { overflow-wrap: anywhere; }
+  .otp-inputs { gap: 6px; }
+  .otp-box { min-height: 48px; font-size: 18px; }
+  .wallet-details-address { overflow-wrap: anywhere; }
+  .dialog-actions { flex-wrap: wrap; }
+  .dialog-actions .button { max-width: 100%; }
   .command-actions button { min-height: 52px; }
   .field-row { grid-template-columns: 1fr; gap: 5px; }
   .drawer-scrim { z-index: 11; }
@@ -550,6 +592,10 @@ kbd { padding: 2px 5px; border: 1px solid rgba(204, 216, 221, .15); border-radiu
   .document-row > .status-pill { display: none; }
   .document-row > .star-button { margin-left: auto; }
   .recovery-banner { flex-direction: column; }
+  .form-dialog { padding: 17px 14px; }
+  .otp-inputs { gap: 5px; }
+  .otp-box { font-size: 17px; }
+  .email-verification h3, .recovery-setup h3 { font-size: 18px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

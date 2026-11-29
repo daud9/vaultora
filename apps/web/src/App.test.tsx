@@ -72,6 +72,108 @@ function setEmptyVaultMocks() {
   }));
 }
 
+/** Mock for POST /api/email-otp, routing on the action field. */
+function otpFetchMock(options: {
+  status?: Record<string, unknown>;
+  correctCode?: string;
+  sendError?: { status: number; payload: unknown };
+  resendAvailableInMs?: number;
+} = {}) {
+  const correct = options.correctCode ?? "123456";
+  return vi.fn(async (_url: unknown, init?: { body?: string }) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      action: string;
+      email?: string;
+      code?: string;
+      contractId?: string;
+    };
+    const now = Date.now();
+    const iso = (ms: number) => new Date(now + ms).toISOString();
+    if (body.action === "send" || body.action === "resend") {
+      if (options.sendError) {
+        return { ok: false, status: options.sendError.status, json: async () => options.sendError!.payload };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          sent: true,
+          email: body.email,
+          sentAt: iso(0),
+          expiresAt: iso(600_000),
+          resendAvailableAt: iso(options.resendAvailableInMs ?? 60_000),
+        }),
+      };
+    }
+    if (body.action === "verify") {
+      if (body.code === correct) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ success: true, verified: true, email: body.email, verifiedAt: iso(0) }),
+        };
+      }
+      return {
+        ok: false,
+        status: 400,
+        json: async () => ({
+          success: false,
+          error: "invalid_code",
+          message: "That code is not correct.",
+          attemptsRemaining: 4,
+        }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        success: true,
+        email: null,
+        codeSent: false,
+        sentAt: null,
+        expiresAt: null,
+        resendAvailableAt: null,
+        verified: false,
+        verifiedAt: null,
+        providerConfigured: true,
+        persistentStore: true,
+        ...(options.status ?? {}),
+      }),
+    };
+  });
+}
+
+function fillOtp(code: string) {
+  const boxes = screen.getAllByLabelText(/Digit \d of 6/);
+  expect(boxes).toHaveLength(6);
+  for (let i = 0; i < 6; i++) fireEvent.change(boxes[i], { target: { value: code[i] } });
+}
+
+async function openPasskeyCreate(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole("button", { name: "Connect wallet" }));
+  await user.click(screen.getByRole("menuitem", { name: /Create wallet with passkey/ }));
+  const dialog = screen.getByRole("dialog");
+  await user.click(within(dialog).getByRole("button", { name: "Create wallet with passkey" }));
+}
+
+const passkeyAddress = "C" + "B".repeat(55);
+
+function mockCreatePasskeyWallet() {
+  return vi.mocked(passkeyWallet.createPasskeyWallet).mockResolvedValue({
+    wallet: {
+      address: passkeyAddress,
+      network: { network: "Testnet", networkPassphrase: "Test SDF Network ; September 2015" },
+      kind: "passkey",
+      provider: "Passkey smart account",
+      credentialId: "cred-1",
+      balance: null,
+    },
+    transactionHash: "deploy-hash",
+  });
+}
+
 async function createEmptyVault() {
   const user = userEvent.setup();
   render(<App />);
@@ -98,6 +200,7 @@ beforeEach(() => {
   vi.mocked(passkeyWallet.fundPasskeyWallet).mockReset();
   vi.mocked(passkeyWallet.getNativeBalance).mockResolvedValue(null);
   setEmptyVaultMocks();
+  vi.stubGlobal("fetch", otpFetchMock());
   window.localStorage.clear();
   window.location.hash = "#overview";
 });
@@ -229,90 +332,118 @@ describe("VAULTORA Phase 1 app", () => {
     }
   });
 
-  it("creates a passkey wallet from the onboarding modal and shows the real address", async () => {
+  it("creates a passkey wallet and walks the email OTP flow to recovery setup", async () => {
     const user = await createEmptyVault();
-    const address = "C" + "B".repeat(55);
-    const createPasskeyWallet = vi.mocked(passkeyWallet.createPasskeyWallet).mockResolvedValue({
-      wallet: {
-        address,
-        network: { network: "Testnet", networkPassphrase: "Test SDF Network ; September 2015" },
-        kind: "passkey",
-        provider: "Passkey smart account",
-        credentialId: "cred-1",
-        balance: null,
-      },
-      transactionHash: "deploy-hash",
-    });
+    const createPasskeyWallet = mockCreatePasskeyWallet();
     try {
-      await user.click(screen.getByRole("button", { name: "Connect wallet" }));
-      await user.click(screen.getByRole("menuitem", { name: /Create wallet with passkey/ }));
-      await screen.findByRole("heading", { name: "Your vault starts here." });
-      const dialog = screen.getByRole("dialog");
-      await user.click(within(dialog).getByRole("button", { name: "Create wallet with passkey" }));
-      // Creation now goes to the mandatory recovery step, not success.
-      expect(await screen.findByText(/Back up your wallet/)).toBeTruthy();
-      expect(screen.getByText(address)).toBeTruthy();
+      await openPasskeyCreate(user);
+      // Creation now goes to the email entry stage, not success.
+      expect(await screen.findByText("Secure your account.")).toBeTruthy();
+      expect(screen.getByText(passkeyAddress)).toBeTruthy();
       expect(createPasskeyWallet).toHaveBeenCalledTimes(1);
-      await user.type(screen.getByLabelText("Recovery email"), "you@example.com");
-      await user.click(screen.getByRole("button", { name: "Email my recovery details" }));
-      await user.click(screen.getByRole("button", { name: /I've sent \/ saved my recovery email/ }));
+      // The modal cannot be closed on the email stage.
+      expect(screen.getByRole("button", { name: "Close wallet onboarding" })).toHaveProperty("disabled", true);
+      await user.keyboard("{Escape}");
+      expect(screen.getByText("Secure your account.")).toBeTruthy();
+      // An invalid email is rejected before anything is sent.
+      await user.type(screen.getByLabelText("Email address"), "not-an-email");
+      await user.click(screen.getByRole("button", { name: "Send verification code" }));
+      expect(await screen.findByRole("alert")).toBeTruthy();
+      expect(screen.queryByText("Check your email")).toBeNull();
+      await user.clear(screen.getByLabelText("Email address"));
+      await user.type(screen.getByLabelText("Email address"), "you@example.com");
+      await user.click(screen.getByRole("button", { name: "Send verification code" }));
+      // OTP stage: live expiry countdown, resend in cooldown, no Continue yet.
+      expect(await screen.findByText("Check your email")).toBeTruthy();
+      expect(screen.getByText(/expires in \d+:\d{2}/)).toBeTruthy();
+      expect(screen.getByRole("button", { name: /Resend code/ })).toHaveProperty("disabled", true);
+      expect(screen.queryByRole("button", { name: "Continue to VAULTORA" })).toBeNull();
+      // A wrong code shows the server error with attempts remaining.
+      fillOtp("000000");
+      await user.click(screen.getByRole("button", { name: "Verify email" }));
+      expect(await screen.findByRole("alert")).toBeTruthy();
+      expect(screen.getByRole("alert").textContent).toMatch(/not correct/i);
+      expect(screen.getByRole("alert").textContent).toMatch(/4 attempts remaining/);
+      expect(screen.queryByText("Set up recovery")).toBeNull();
+      // The correct code advances to recovery setup.
+      fillOtp("123456");
+      await user.click(screen.getByRole("button", { name: "Verify email" }));
+      expect(await screen.findByText("Set up recovery")).toBeTruthy();
+      expect(screen.getByText("Email verified: you@example.com")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Continue to VAULTORA" })).toHaveProperty("disabled", false);
       await user.click(screen.getByRole("button", { name: "Continue to VAULTORA" }));
       expect(await screen.findByText("Wallet ready on Stellar Testnet")).toBeTruthy();
-      expect(screen.getByText("Recovery email: you@example.com · No backup passkey yet")).toBeTruthy();
+      expect(screen.getByText("Email verified: you@example.com")).toBeTruthy();
+      expect(screen.getByText("No backup passkey yet")).toBeTruthy();
       await user.click(screen.getByRole("button", { name: "Continue to VAULTORA" }));
       expect(screen.queryByRole("heading", { name: "Your vault starts here." })).toBeNull();
     } finally {
       createPasskeyWallet.mockReset();
     }
-  });
+  }, 20000);
 
-  it("requires email recovery before continuing after passkey creation", async () => {
+  it("shows the provider-not-configured error plainly and does not advance", async () => {
+    vi.stubGlobal(
+      "fetch",
+      otpFetchMock({
+        sendError: {
+          status: 503,
+          payload: {
+            success: false,
+            error: "email_not_configured",
+            message: "Email is not configured on this deployment.",
+          },
+        },
+      }),
+    );
     const user = await createEmptyVault();
-    const address = "C" + "B".repeat(55);
-    const createPasskeyWallet = vi.mocked(passkeyWallet.createPasskeyWallet).mockResolvedValue({
-      wallet: {
-        address,
-        network: { network: "Testnet", networkPassphrase: "Test SDF Network ; September 2015" },
-        kind: "passkey",
-        provider: "Passkey smart account",
-        credentialId: "cred-1",
-        balance: null,
-      },
-      transactionHash: "deploy-hash",
-    });
+    const createPasskeyWallet = mockCreatePasskeyWallet();
     try {
-      await user.click(screen.getByRole("button", { name: "Connect wallet" }));
-      await user.click(screen.getByRole("menuitem", { name: /Create wallet with passkey/ }));
-      const dialog = screen.getByRole("dialog");
-      await user.click(within(dialog).getByRole("button", { name: "Create wallet with passkey" }));
-      await screen.findByText(/Back up your wallet/);
-      // Continue and the confirmation are both blocked until recovery
-      // is recorded, and the modal cannot be closed in this stage.
-      expect(screen.getByRole("button", { name: "Continue to VAULTORA" })).toHaveProperty("disabled", true);
-      expect(screen.getByRole("button", { name: /I've sent \/ saved my recovery email/ })).toHaveProperty("disabled", true);
-      expect(screen.getByRole("button", { name: "Close wallet onboarding" })).toHaveProperty("disabled", true);
-      await user.keyboard("{Escape}");
-      expect(screen.getByText(/Back up your wallet/)).toBeTruthy();
-      expect(screen.getByText(/Email alone cannot restore this wallet/)).toBeTruthy();
-      // An invalid email is rejected before anything is recorded.
-      await user.type(screen.getByLabelText("Recovery email"), "not-an-email");
-      await user.click(screen.getByRole("button", { name: "Email my recovery details" }));
+      await openPasskeyCreate(user);
+      expect(await screen.findByText("Secure your account.")).toBeTruthy();
+      await user.type(screen.getByLabelText("Email address"), "you@example.com");
+      await user.click(screen.getByRole("button", { name: "Send verification code" }));
       expect(await screen.findByRole("alert")).toBeTruthy();
-      expect(screen.getByRole("button", { name: "Continue to VAULTORA" })).toHaveProperty("disabled", true);
-      await user.clear(screen.getByLabelText("Recovery email"));
-      await user.type(screen.getByLabelText("Recovery email"), "you@example.com");
-      await user.click(screen.getByRole("button", { name: "Email my recovery details" }));
-      await user.click(screen.getByRole("button", { name: /I've sent \/ saved my recovery email/ }));
-      expect(screen.getByRole("button", { name: "Continue to VAULTORA" })).toHaveProperty("disabled", false);
+      expect(screen.getByRole("alert").textContent).toMatch(/not configured/i);
+      expect(screen.getByText("Secure your account.")).toBeTruthy();
+      expect(screen.queryByText("Check your email")).toBeNull();
     } finally {
       createPasskeyWallet.mockReset();
     }
-  });
+  }, 15000);
 
-  it("sends a returning passkey user without recovery to the mandatory recovery step", async () => {
-    const address = "C" + "B".repeat(55);
+  it("resends a code once the cooldown has passed and clears the old code", async () => {
+    const fetchMock = otpFetchMock({ resendAvailableInMs: -1000 });
+    vi.stubGlobal("fetch", fetchMock);
+    const user = await createEmptyVault();
+    const createPasskeyWallet = mockCreatePasskeyWallet();
+    try {
+      await openPasskeyCreate(user);
+      expect(await screen.findByText("Secure your account.")).toBeTruthy();
+      await user.type(screen.getByLabelText("Email address"), "you@example.com");
+      await user.click(screen.getByRole("button", { name: "Send verification code" }));
+      expect(await screen.findByText("Check your email")).toBeTruthy();
+      fillOtp("000000");
+      const resend = screen.getByRole("button", { name: "Resend code" });
+      expect(resend).toHaveProperty("disabled", false);
+      await user.click(resend);
+      await waitFor(() => {
+        const calls = fetchMock.mock.calls.map((call) => JSON.parse(String((call[1] as { body: string }).body)).action);
+        expect(calls).toContain("resend");
+      });
+      expect(screen.getAllByLabelText(/Digit \d of 6/).every((box) => (box as HTMLInputElement).value === "")).toBe(true);
+      // Change email goes back to the email stage and clears the code.
+      await user.click(screen.getByRole("button", { name: "Change email" }));
+      expect(await screen.findByText("Secure your account.")).toBeTruthy();
+      expect((screen.getByLabelText("Email address") as HTMLInputElement).value).toBe("you@example.com");
+    } finally {
+      createPasskeyWallet.mockReset();
+    }
+  }, 15000);
+
+  it("sends a returning passkey user without verification to the email step", async () => {
     vi.mocked(passkeyWallet.restorePasskeySession).mockResolvedValue({
-      address,
+      address: passkeyAddress,
       network: { network: "Testnet", networkPassphrase: "Test SDF Network ; September 2015" },
       kind: "passkey",
       provider: "Passkey smart account",
@@ -320,27 +451,62 @@ describe("VAULTORA Phase 1 app", () => {
       balance: null,
     });
     await createEmptyVault();
-    // The silent restore runs when the vault unlocks.
-    expect(await screen.findByText(/Back up your wallet/)).toBeTruthy();
-    expect(screen.getByText(address)).toBeTruthy();
+    // The silent restore runs when the vault unlocks; the server says
+    // nothing is verified, so the email stage opens.
+    expect(await screen.findByText("Secure your account.")).toBeTruthy();
+    expect(screen.getByText(passkeyAddress)).toBeTruthy();
   });
 
-  it("does not force recovery on a returning passkey user who already completed it", async () => {
-    const address = "C" + "B".repeat(55);
+  it("restores the verify stage for a returning user with a live code (refresh during verification)", async () => {
+    const now = Date.now();
+    vi.stubGlobal(
+      "fetch",
+      otpFetchMock({
+        status: {
+          email: "you@example.com",
+          codeSent: true,
+          sentAt: new Date(now - 60_000).toISOString(),
+          expiresAt: new Date(now + 540_000).toISOString(),
+          resendAvailableAt: new Date(now - 1000).toISOString(),
+          verified: false,
+        },
+      }),
+    );
+    vi.mocked(passkeyWallet.restorePasskeySession).mockResolvedValue({
+      address: passkeyAddress,
+      network: { network: "Testnet", networkPassphrase: "Test SDF Network ; September 2015" },
+      kind: "passkey",
+      provider: "Passkey smart account",
+      credentialId: "cred-1",
+      balance: null,
+    });
+    await createEmptyVault();
+    expect(await screen.findByText("Check your email")).toBeTruthy();
+    expect(screen.getByText(/you@example.com/)).toBeTruthy();
+    expect(screen.queryByText("Secure your account.")).toBeNull();
+  });
+
+  it("sends a verified returning user to recovery setup, never back to email", async () => {
+    vi.stubGlobal(
+      "fetch",
+      otpFetchMock({ status: { email: "you@example.com", verified: true, verifiedAt: "2026-11-29T12:02:00.000Z" } }),
+    );
     window.localStorage.setItem(
       "vaultora-passkey-recovery:v1",
       JSON.stringify({
-        [address]: {
-          contractId: address,
+        [passkeyAddress]: {
+          contractId: passkeyAddress,
           email: "you@example.com",
-          sentAt: "2026-11-27T00:00:00.000Z",
-          method: "mailto",
+          sentAt: "2026-11-29T12:00:00.000Z",
+          emailVerified: true,
+          emailVerifiedAt: "2026-11-29T12:02:00.000Z",
+          recoverySetupDone: false,
           backupPasskeyAdded: false,
         },
       }),
     );
     vi.mocked(passkeyWallet.restorePasskeySession).mockResolvedValue({
-      address,
+      address: passkeyAddress,
       network: { network: "Testnet", networkPassphrase: "Test SDF Network ; September 2015" },
       kind: "passkey",
       provider: "Passkey smart account",
@@ -348,44 +514,70 @@ describe("VAULTORA Phase 1 app", () => {
       balance: null,
     });
     await createEmptyVault();
-    await waitFor(() => expect(screen.queryByText(/Back up your wallet/)).toBeNull());
+    expect(await screen.findByText("Set up recovery")).toBeTruthy();
+    expect(screen.queryByText("Secure your account.")).toBeNull();
+    expect(screen.queryByText("Check your email")).toBeNull();
+  });
+
+  it("does not force verification on a returning passkey user who already completed setup", async () => {
+    vi.stubGlobal(
+      "fetch",
+      otpFetchMock({ status: { email: "you@example.com", verified: true, verifiedAt: "2026-11-29T12:02:00.000Z" } }),
+    );
+    window.localStorage.setItem(
+      "vaultora-passkey-recovery:v1",
+      JSON.stringify({
+        [passkeyAddress]: {
+          contractId: passkeyAddress,
+          email: "you@example.com",
+          sentAt: "2026-11-29T12:00:00.000Z",
+          emailVerified: true,
+          emailVerifiedAt: "2026-11-29T12:02:00.000Z",
+          recoverySetupDone: true,
+          completedAt: "2026-11-29T12:03:00.000Z",
+          backupPasskeyAdded: false,
+        },
+      }),
+    );
+    vi.mocked(passkeyWallet.restorePasskeySession).mockResolvedValue({
+      address: passkeyAddress,
+      network: { network: "Testnet", networkPassphrase: "Test SDF Network ; September 2015" },
+      kind: "passkey",
+      provider: "Passkey smart account",
+      credentialId: "cred-1",
+      balance: null,
+    });
+    await createEmptyVault();
+    await waitFor(() => expect(screen.queryByText("Secure your account.")).toBeNull());
+    await waitFor(() => expect(screen.queryByText("Check your email")).toBeNull());
     expect(screen.getByRole("heading", { name: /Your documents, in your hands\./ })).toBeTruthy();
   });
 
-  it("adds a backup passkey from the recovery step", async () => {
+  it("adds a backup passkey from the recovery setup step", async () => {
     const user = await createEmptyVault();
-    const address = "C" + "B".repeat(55);
-    const createPasskeyWallet = vi.mocked(passkeyWallet.createPasskeyWallet).mockResolvedValue({
-      wallet: {
-        address,
-        network: { network: "Testnet", networkPassphrase: "Test SDF Network ; September 2015" },
-        kind: "passkey",
-        provider: "Passkey smart account",
-        credentialId: "cred-1",
-        balance: null,
-      },
-      transactionHash: "deploy-hash",
-    });
+    const createPasskeyWallet = mockCreatePasskeyWallet();
     const addBackupPasskey = vi.mocked(passkeyWallet.addBackupPasskey).mockResolvedValue({
       credentialId: "cred-backup",
       hash: "backup-hash",
     });
     try {
-      await user.click(screen.getByRole("button", { name: "Connect wallet" }));
-      await user.click(screen.getByRole("menuitem", { name: /Create wallet with passkey/ }));
-      const dialog = screen.getByRole("dialog");
-      await user.click(within(dialog).getByRole("button", { name: "Create wallet with passkey" }));
-      await screen.findByText(/Back up your wallet/);
-      await user.type(screen.getByLabelText("Recovery email"), "you@example.com");
-      await user.click(screen.getByRole("button", { name: "Email my recovery details" }));
-      await user.click(screen.getByRole("button", { name: /I've sent \/ saved my recovery email/ }));
+      await openPasskeyCreate(user);
+      expect(await screen.findByText("Secure your account.")).toBeTruthy();
+      await user.type(screen.getByLabelText("Email address"), "you@example.com");
+      await user.click(screen.getByRole("button", { name: "Send verification code" }));
+      expect(await screen.findByText("Check your email")).toBeTruthy();
+      fillOtp("123456");
+      await user.click(screen.getByRole("button", { name: "Verify email" }));
+      expect(await screen.findByText("Set up recovery")).toBeTruthy();
       await user.click(screen.getByRole("button", { name: /Add a backup passkey/ }));
       expect(addBackupPasskey).toHaveBeenCalledWith("you@example.com");
       expect(await screen.findByText("Backup passkey added. It can connect this wallet on its own. Transaction: backup-hash")).toBeTruthy();
-      expect(screen.getByText(/Recovery email recorded: you@example.com · Backup passkey added/)).toBeTruthy();
+      await user.click(screen.getByRole("button", { name: "Continue to VAULTORA" }));
+      expect(await screen.findByText("Wallet ready on Stellar Testnet")).toBeTruthy();
+      expect(screen.getByText("Backup passkey added")).toBeTruthy();
     } finally {
       createPasskeyWallet.mockReset();
       addBackupPasskey.mockReset();
     }
-  });
+  }, 15000);
 });

@@ -1,35 +1,29 @@
 /**
- * Mandatory email recovery backup for a passkey smart-account wallet.
+ * Email verification + recovery-setup record for a passkey
+ * smart-account wallet.
  *
  * HONEST DESIGN — read this before changing anything:
  *
  * An email address is NOT a cryptographic recovery key. It cannot by
  * itself restore a lost passkey, decrypt anything, or re-create a smart
- * account. There is no backend email service for wallet recovery in
- * this repo (the Supabase OTP flow in supabaseVault.ts is for encrypted
- * document cloud sync only and must not be conflated with this).
+ * account. Email verification only proves the user controls an inbox
+ * at the address they typed, so VAULTORA can send account
+ * notifications and recovery instructions there. The verification
+ * itself is server-side (POST /api/email-otp); the record kept here
+ * is local bookkeeping only and is NEVER trusted on its own — the
+ * app re-confirms verification with the server status endpoint on
+ * load/restore before treating a wallet as verified.
  *
- * What email does here:
- * 1. It records a recovery contact for the wallet (non-secret metadata
- *    only: contract address, email, when the details were sent/saved,
- *    and whether a backup passkey was enrolled).
- * 2. It delivers the wallet's contract address, a link back to
- *    VAULTORA, and the steps to add a backup passkey — via the user's
- *    own mail app (a `mailto:` link; VAULTORA sends nothing itself)
- *    or by copying the same text.
- * 3. It gives the user a reason to enroll a second passkey on another
- *    device *before* losing the first device. That second passkey is
- *    the actual backup; the email is only how the user finds their way
- *    back to enroll it.
- *
- * If the only passkey is lost and no backup passkey was ever enrolled,
- * the account is unrecoverable. The UI and docs must say that plainly
- * and must never claim otherwise.
+ * What actually backs the wallet up is a second passkey enrolled on
+ * another device. If the only passkey is lost and no backup passkey
+ * was ever enrolled, the account is unrecoverable. The UI and docs
+ * must say that plainly and must never claim otherwise.
  *
  * Nothing secret is stored here: no private keys, no seed phrases, no
- * passkey private material — only the public contract address and the
- * email the user typed. Storage is localStorage, guarded so restricted
- * storage never crashes the app.
+ * passkey private material, and never an OTP code — only the public
+ * contract address, the email the user typed, and verification flags.
+ * Storage is localStorage, guarded so restricted storage never
+ * crashes the app.
  */
 
 export const RECOVERY_STORAGE_KEY = "vaultora-passkey-recovery:v1";
@@ -37,27 +31,25 @@ export const RECOVERY_STORAGE_KEY = "vaultora-passkey-recovery:v1";
 export const RECOVERY_WARNING =
   "Email alone cannot restore this wallet. If you lose your only passkey and never added a backup passkey, the account is unrecoverable.";
 
-export type RecoveryMethod = "mailto" | "copy";
-
 export interface RecoveryRecord {
   /** Public smart-account contract address (C…). Never a secret. */
   contractId: string;
   email: string;
-  /** ISO timestamp when the recovery details were sent/saved. */
+  /** ISO timestamp when the email was verified server-side. */
   sentAt: string;
-  method: RecoveryMethod;
+  /** True only once the server has confirmed the email (OTP verified). */
+  emailVerified: boolean;
+  /** ISO timestamp of the server-confirmed verification. */
+  emailVerifiedAt?: string;
+  /** True once the user finished the recovery setup step. */
+  recoverySetupDone: boolean;
+  /** ISO timestamp when the recovery setup step was completed. */
+  completedAt?: string;
   backupPasskeyAdded: boolean;
   backupCredentialId?: string;
 }
 
 export type RecoveryStorage = Pick<Storage, "getItem" | "setItem">;
-
-function defaultOrigin(): string {
-  if (typeof window !== "undefined" && window.location?.origin) {
-    return window.location.origin;
-  }
-  return "https://vaultora-flax.vercel.app";
-}
 
 /** Returns an error message, or null when the address is acceptable. */
 export function validateRecoveryEmail(email: string): string | null {
@@ -68,89 +60,6 @@ export function validateRecoveryEmail(email: string): string | null {
     return "Enter a valid email address, for example you@example.com.";
   }
   return null;
-}
-
-/**
- * Link back to VAULTORA for the recovery email. The contract id travels
- * as a query parameter only so the user can see which wallet it belongs
- * to; it is a public address, never a secret.
- */
-export function buildRecoveryLink(contractId: string, origin: string = defaultOrigin()): string {
-  if (!contractId.trim()) throw new Error("A wallet address is required to build a recovery link.");
-  const base = origin.replace(/\/+$/, "");
-  return `${base}/?recovery=${encodeURIComponent(contractId.trim())}#overview`;
-}
-
-export function buildRecoveryEmailBody(args: {
-  contractId: string;
-  email: string;
-  origin?: string;
-}): string {
-  const contractId = args.contractId.trim();
-  if (!contractId) throw new Error("A wallet address is required to build recovery details.");
-  const link = buildRecoveryLink(contractId, args.origin ?? defaultOrigin());
-  return [
-    "VAULTORA wallet recovery details",
-    "",
-    `Your Stellar Testnet smart-account wallet: ${contractId}`,
-    `Open VAULTORA: ${link}`,
-    "",
-    "What this email does:",
-    "- It records this email as your recovery contact for the wallet above.",
-    "- It gives you the wallet address and a link back to VAULTORA.",
-    "",
-    "How to add a backup passkey (do this before losing your first device):",
-    "1. Open VAULTORA from the link above and connect with your passkey.",
-    "2. Open the wallet menu and choose to add a backup passkey.",
-    "3. Approve the passkey prompt on the second device. That second",
-    "   passkey can then connect the same wallet on its own.",
-    "",
-    `IMPORTANT: ${RECOVERY_WARNING}`,
-    "This email holds no key, seed phrase, or passkey material, and",
-    "VAULTORA never sends wallet recovery emails from a server.",
-    "",
-    "Testnet only — Testnet XLM has no real monetary value.",
-  ].join("\n");
-}
-
-export function buildRecoveryMailto(
-  email: string,
-  contractId: string,
-  origin?: string,
-): string {
-  const to = email.trim();
-  const subject = "Your VAULTORA wallet recovery details";
-  const body = buildRecoveryEmailBody({ contractId, email: to, origin });
-  return `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
-}
-
-export type MailtoOpener = (url: string) => void;
-
-function defaultMailtoOpener(url: string): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.location.href = url;
-  } catch {
-    // Opening the mail app is best-effort; the caller still records
-    // that the user chose to send the details.
-  }
-}
-
-/**
- * Opens the user's own mail app with the recovery details pre-filled.
- * Returns the mailto URL. VAULTORA sends nothing itself and cannot
- * confirm delivery — the caller must ask the user to confirm they sent
- * or saved it.
- */
-export function openRecoveryMailto(
-  email: string,
-  contractId: string,
-  origin?: string,
-  opener: MailtoOpener = defaultMailtoOpener,
-): string {
-  const url = buildRecoveryMailto(email, contractId, origin);
-  opener(url);
-  return url;
 }
 
 function getStorage(storage?: RecoveryStorage | null): RecoveryStorage | null {
@@ -196,19 +105,27 @@ export function getRecoveryRecord(
   return readAll(storage)[contractId.trim()] ?? null;
 }
 
-/** True only when an email was recorded for this wallet. */
+/**
+ * True only when the email for this wallet was verified server-side.
+ * Callers must still re-confirm with the server status endpoint on
+ * load/restore — this local flag is bookkeeping, not proof.
+ */
 export function hasCompletedRecovery(
   contractId: string,
   storage?: RecoveryStorage | null,
 ): boolean {
   const record = getRecoveryRecord(contractId, storage);
-  return Boolean(record && record.email.trim());
+  return Boolean(record && record.emailVerified && record.email.trim());
 }
 
-export function recordRecoveryEmail(
+/**
+ * Record a server-confirmed email verification. Call only after the
+ * /api/email-otp verify action returned success.
+ */
+export function recordEmailVerified(
   contractId: string,
   email: string,
-  method: RecoveryMethod,
+  verifiedAt?: string,
   storage?: RecoveryStorage | null,
 ): RecoveryRecord {
   const trimmedContract = contractId.trim();
@@ -217,13 +134,37 @@ export function recordRecoveryEmail(
   if (validation) throw new Error(validation);
   const records = readAll(storage);
   const existing = records[trimmedContract];
+  const now = verifiedAt ?? new Date().toISOString();
   const record: RecoveryRecord = {
     contractId: trimmedContract,
     email: email.trim(),
-    sentAt: new Date().toISOString(),
-    method,
+    sentAt: existing?.sentAt ?? now,
+    emailVerified: true,
+    emailVerifiedAt: now,
+    recoverySetupDone: existing?.recoverySetupDone ?? false,
+    ...(existing?.completedAt ? { completedAt: existing.completedAt } : {}),
     backupPasskeyAdded: existing?.backupPasskeyAdded ?? false,
     ...(existing?.backupCredentialId ? { backupCredentialId: existing.backupCredentialId } : {}),
+  };
+  records[trimmedContract] = record;
+  writeAll(records, storage);
+  return record;
+}
+
+/** Mark the recovery setup step complete for a verified wallet. */
+export function markRecoverySetupDone(
+  contractId: string,
+  storage?: RecoveryStorage | null,
+): RecoveryRecord | null {
+  const trimmedContract = contractId.trim();
+  if (!trimmedContract) return null;
+  const records = readAll(storage);
+  const existing = records[trimmedContract];
+  if (!existing) return null;
+  const record: RecoveryRecord = {
+    ...existing,
+    recoverySetupDone: true,
+    completedAt: new Date().toISOString(),
   };
   records[trimmedContract] = record;
   writeAll(records, storage);

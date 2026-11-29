@@ -1,1 +1,1 @@
-{"functions":{"api/relayer.ts":{"maxDuration":60}}}
+{"functions":{"api/email-otp.ts":{"maxDuration":30},"api/relayer.ts":{"maxDuration":60}}}
