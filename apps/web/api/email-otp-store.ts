@@ -19,7 +19,11 @@
  *    verified state survives for `status` checks).
  *
  * `createOtpStore()` picks Upstash when `UPSTASH_REDIS_REST_URL` and
- * `UPSTASH_REDIS_REST_TOKEN` are both set, otherwise in-memory.
+ * `UPSTASH_REDIS_REST_TOKEN` are both set, otherwise in-memory. The
+ * Vercel Marketplace Upstash integration provisions the same database
+ * under the legacy Vercel KV names instead (`KV_REST_API_URL` and
+ * `KV_REST_API_TOKEN`), so those are accepted as a fallback when the
+ * `UPSTASH_REDIS_REST_*` pair is absent.
  */
 import type { OtpRecord } from "./email-otp-handler.js";
 
@@ -51,8 +55,9 @@ export class InMemoryOtpStore implements OtpStore {
       console.warn(
         "[email-otp] Using InMemoryOtpStore in production: verification codes " +
           "do not survive across serverless instances or cold starts. Set " +
-          "UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN to use the " +
-          "persistent store.",
+          "UPSTASH_REDIS_REST_URL and UPSTASH_REDIS_REST_TOKEN (or the " +
+          "Vercel integration's KV_REST_API_URL and KV_REST_API_TOKEN) to " +
+          "use the persistent store.",
       );
     }
   }
@@ -135,14 +140,18 @@ export class UpstashRedisOtpStore implements OtpStore {
 /**
  * Pick the store from the environment: Upstash when both REST variables
  * are set, otherwise the dev/local in-memory store (with its production
- * warning). `env` is injectable for tests.
+ * warning). `env` is injectable for tests. The `UPSTASH_REDIS_REST_*`
+ * names win when set; the Vercel Marketplace Upstash integration
+ * provisions the same database as `KV_REST_API_URL` /
+ * `KV_REST_API_TOKEN`, so those are the fallback pair.
  */
 export function createOtpStore(
   env: Record<string, string | undefined> = process.env,
   now: () => number = Date.now,
 ): OtpStore {
-  const url = env.UPSTASH_REDIS_REST_URL?.trim();
-  const token = env.UPSTASH_REDIS_REST_TOKEN?.trim();
+  const url = env.UPSTASH_REDIS_REST_URL?.trim() || env.KV_REST_API_URL?.trim();
+  const token =
+    env.UPSTASH_REDIS_REST_TOKEN?.trim() || env.KV_REST_API_TOKEN?.trim();
   if (url && token) {
     return new UpstashRedisOtpStore(url, token, now);
   }

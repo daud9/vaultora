@@ -182,8 +182,11 @@ The store is **Upstash Redis REST** when `UPSTASH_REDIS_REST_URL` and
 `UPSTASH_REDIS_REST_TOKEN` are both set, otherwise an in-memory store
 — which is dev-only: Vercel serverless instances do not share memory,
 so on a real deployment a code stored by one instance is unverifiable
-by another unless Upstash is configured. Set the Upstash vars before
-relying on this in production.
+by another unless Upstash is configured. The Vercel Marketplace
+Upstash integration provisions the same database under the legacy
+Vercel KV names (`KV_REST_API_URL` / `KV_REST_API_TOKEN`), which the
+store accepts as a fallback when the `UPSTASH_REDIS_REST_*` pair is
+absent. Set the Upstash vars before relying on this in production.
 
 **What email does (and what it does not do).** An email address is not
 a cryptographic recovery key. It cannot by itself restore a lost
@@ -617,8 +620,9 @@ Android works until this has been run on a real device.
 ### Email OTP verification + recovery (desktop or Android, real device)
 
 Requires `RESEND_API_KEY` set on the deployment (and
-`UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` if the preview
-runs on more than one serverless instance — without them the
+`UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` — or the Vercel
+integration's `KV_REST_API_URL` / `KV_REST_API_TOKEN` — if the preview
+runs on more than one serverless instance; without them the
 in-memory store cannot verify a code stored by another instance).
 `RESEND_FROM_EMAIL` defaults to `Vaultora
 <no-reply@vaultora.priceshield.web.id>` on the verified domain;
