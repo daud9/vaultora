@@ -57,12 +57,19 @@ import {
   rpc,
   xdr,
 } from "@stellar/stellar-sdk";
+// NOTE (2026-11-29): the ".js" extension is load-bearing. Vercel compiles
+// each api/*.ts file to a sibling *.js and serves it with plain Node ESM,
+// which does NOT resolve extensionless relative imports. The bare
+// "./relayer-validation" import failed at runtime with "Cannot find module
+// '/var/task/apps/web/api/relayer-validation'" on the live preview, even
+// though esbuild bundling resolves it fine — so do not "simplify" this
+// back to an extensionless import.
 import {
   RELAYER_ACCOUNT_WASM_HASH,
   RELAYER_MAX_BODY_BYTES,
   classifyRelayerPayload,
   hexEncode,
-} from "./relayer-validation";
+} from "./relayer-validation.js";
 
 // `process` is declared locally so this file typechecks under the app's
 // tsconfig, which does not include `@types/node`.

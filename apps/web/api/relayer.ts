@@ -18,7 +18,7 @@
  * If the next attempt still fails, the app will now show the actual
  * cause instead of "status 500".
  */
-import type { RelayerRequest, RelayerResponse } from "./relayer-handler";
+import type { RelayerRequest, RelayerResponse } from "./relayer-handler.js";
 
 function sendJsonError(res: RelayerResponse, status: number, message: string): void {
   const body = JSON.stringify({ success: false, error: message, message });

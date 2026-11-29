@@ -384,6 +384,21 @@ or in the response helpers. The handler code itself is proven: the
 exact kit payload (synthetic P-256 passkey, shared deployer) run
 through the local handler deployed a real smart account on Testnet
 twice (tx `60ce5ec6…e3314a`, ledger 5961664; tx `f2ec536d…02dfc6`).
+Re-proven 2026-11-29 with the current code: the exact kit payload
+(synthetic P-256 passkey, shared deployer) through the local handler
+deployed a third real smart account (tx
+`7a0a9230f118436248d5ced986bac8d3465399518d1d40a98217b1a6db929b0d`,
+ledger 5983645, contract
+`CANT2QWWRK466NXHXG6PGBMF2UJMAKTLHIKAKRN7QFGAYUNWUQLVAA2I`,
+on-chain WASM hash verified). Handler round-trip took ~9s.
+Bundled-form proof 2026-11-29: the entry point bundled with esbuild
+(the bundler Vercel uses) emits the dynamic-import chunk for
+`relayer-handler`, and the bundled entry deployed a fourth real smart
+account through the handler (tx
+`bf92df393460469e4eed8b6d5f6763d37ca50ba68af95bcc42eeedf036ab766c`,
+contract `CDCINTLOGT3PRBCA5V4Z7LBDMYHLLYJ5JGG6CZQCK65ECMDRO36B3WFF`,
+WASM hash verified) — so the dynamic import resolves in the form
+Vercel serves. 109/109 tests pass, `tsc` clean, `vite build` succeeds.
 Fix shipped: `api/relayer.ts` is now a thin entry point with no
 runtime imports that dynamically imports `api/relayer-handler.ts`
 inside a try/catch, and all responses use raw Node methods
@@ -391,9 +406,51 @@ inside a try/catch, and all responses use raw Node methods
 so a load failure now surfaces as a JSON error naming the cause
 instead of a bare platform 500. The deliberate rejection probes
 (invalid func, token-transfer func) still await a signed-in session:
-anonymous probes get 401 from Vercel deployment protection. A real
+anonymous probes get 401 from Vercel deployment protection.
+
+Root cause found 2026-11-29 (Daud's retest ~09:58 WAT): the named
+error finally surfaced — "Relayer failed to start: Cannot find module
+'/var/task/apps/web/api/relayer-validation' imported from
+'/var/task/apps/web/api/relayer-handler.js'". `relayer-handler.ts`
+imported `./relayer-validation` with no file extension. Vercel
+compiles each `api/*.ts` file to a sibling `*.js` and serves it with
+plain Node ESM, which does not resolve extensionless relative
+imports — so the handler could never load on Vercel at all. The
+earlier esbuild-bundle proof masked this: esbuild resolves
+extensionless imports at bundle time, so the bundle worked while
+Vercel's per-file serving did not. Fix: the handler (and the
+type-only import in the entry point) now import
+`./relayer-validation.js` / `./relayer-handler.js` — the explicit
+extension Node ESM requires. Reproduced first with the pre-fix code
+transpiled per-file (the control returned the identical "Cannot find
+module" 502), then proven with the fixed code transpiled the same
+way: the entry point returned 200 and deployed a fifth real smart
+account on Testnet (tx
+`4249339603982998d42ef4e21f319099c48de3f967666fae8ad6a25b6aa779dd`,
+ledger 5983880, contract
+`CA4KJPASVF2HZ6PYLHIGODUE2KHAVFEMGI5TBYS445P6LU5FQPQH3EN6`, WASM
+hash verified). The proof used a throwaway Friendbot-funded sponsor
+(the production sponsor secret is only in the Vercel env var and the
+API does not return sensitive values); the code path is identical.
+109/109 tests pass, `tsc` clean, `vite build` succeeds. A real
 sponsored deployment from Daud's device still has not succeeded — the
 next phone attempt is the test.
+
+Live-state check 2026-11-29: the sponsor account
+`GAOKZ6BA6QS3OSRUQIACV7VNHJHTKFMKAHCQMEEV2JMMY44AFACITZ7I` still
+holds exactly 10,000 XLM and its only transaction is the original
+Friendbot funding — so the live relayer has never submitted anything.
+That is consistent with either (a) no phone retest since the
+thin-entry-point deployment went live (2026-11-28 03:48 WAT), or (b) a
+retest that failed before submission. The live function cannot be
+probed from the VM: anonymous requests get 401 from Vercel deployment
+protection and the project has no protection-bypass secret, so only a
+signed-in browser session (Daud's phone) can reach `/api/relayer`.
+If the next phone attempt fails, the app will now show the real cause
+as a JSON error instead of a bare 500 — record the exact message
+(e.g. a 502 "Relayer failed to start: …", 503 "Relayer is not
+configured.", or a 400 simulation error), and a 401 means the Vercel
+SSO session expired: re-open the preview link fresh and try again.
 
 Note: in this VM, `pnpm install` hits an `EPERM: fchown` error when
 writing the lockfile (overlay filesystem); the lockfile was generated
