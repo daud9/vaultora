@@ -160,16 +160,19 @@ thin entry point + `apps/web/api/email-otp-handler.ts`, store in
 `resend`, `status`. Requests are `{action, contractId, email, code?}`
 with `contractId` matching `/^C[A-Z0-9]{55}$/` and a 254-character
 email limit. Non-POST is 405; unknown actions, bad JSON, and missing
-fields are 400. The provider is **Resend** (`RESEND_API_KEY`,
-`RESEND_FROM_EMAIL`, default sender `VAULTORA
-<onboarding@resend.dev>`); with no `RESEND_API_KEY` the endpoint
+fields are 400. The provider is **Resend** via the official SDK
+(`resend` npm package, `RESEND_API_KEY`, `RESEND_FROM_EMAIL`,
+`APP_BASE_URL`; default sender `Vaultora
+<no-reply@vaultora.priceshield.web.id>` on the verified domain — the
+email includes an "Open VAULTORA" link when `APP_BASE_URL` is set);
+with no `RESEND_API_KEY` the endpoint
 answers 503 `email_not_configured` and stores nothing, and the app
 shows that plainly and does not advance.
 
 **Security controls.** The code is a random 6 digits; only its SHA-256
 hash is ever stored, and verification compares hashes with
 `timingSafeEqual` — the plaintext code is never returned, logged, or
-persisted. Codes expire after **10 minutes**, are **single-use**
+persisted. Codes expire after **5 minutes**, are **single-use**
 (a correct verify deletes the record), and lock out after **5 wrong
 attempts**. Resend enforces a **60-second cooldown** and issues a new
 code (the old one stops working). Sends are capped at **5 per hour per
@@ -225,14 +228,23 @@ This is covered by tests (returning-user routing, refresh during
 verification, completed-setup bypass); a live-device re-check is
 still in the manual plan below.
 
-**What is NOT verified (2026-11-29).** Real email delivery has never
-happened: no `RESEND_API_KEY` exists anywhere, no real email has ever
-been sent, and the passing send tests use a fake provider — a green
-send test is not delivery proof. The full flow on a real device
+**What is NOT verified (2026-11-29).** Real email delivery from the
+new default sender has NOT succeeded: a real test send from `Vaultora
+<no-reply@vaultora.priceshield.web.id>` to shinaoluwa55@gmail.com via
+the stored Sending-access key failed with HTTP 403 `{"message":"The
+vaultora.priceshield.web.id domain is not verified. Please, add and
+verify your domain on https://resend.com/domains","name":"validation_error","statusCode":403}`.
+A diagnostic send from `VAULTORA <onboarding@resend.dev>` with the
+same key succeeded (email id
+`01a227b7-418e-7b82-9531-baf61193aadc`), so the stored key is valid —
+the domain is not verified on the stored key's Resend account. Until
+the domain is verified on the account whose key lands on Vercel — or
+`RESEND_FROM_EMAIL` is set to a verified sender — deployed sends from
+the default sender will fail with 403. The full flow on a real device
 (passkey ceremony → real code in a real inbox → verify → recovery)
-has not been run. Both need a configured Resend key (and a verified
-sending domain for production) plus a phone retest. See "Verification"
-for the full 13-spec-test table.
+has not been run. Both need the domain verified (or an overridden
+sender), the three env vars set on Vercel, and a phone retest. See
+"Verification" for the full 13-spec-test table.
 
 ### Faucet — "Request Testnet XLM"
 
@@ -535,7 +547,7 @@ but that gap is real and `tsc` alone does not prove the api files.
 |---|-----------|--------|------------|
 | 1 | Valid email submission | PASS | `api/email-otp.test.ts` "sends a code, stores only its hash…"; `emailVerification.test.ts` "sends a code with the documented request shape" |
 | 2 | Invalid email | PASS | `api/email-otp.test.ts` "rejects an invalid email and sends nothing"; `App.test.tsx` invalid email rejected before send |
-| 3 | OTP delivery | PASS (fake provider) / **NOT VERIFIED** (real delivery) | Fake-provider send path passes; no `RESEND_API_KEY` exists anywhere, no real email has ever been sent — a green send test is not delivery proof |
+| 3 | OTP delivery | PASS (fake provider + SDK mock) / **NOT VERIFIED** (real delivery from new sender) | Fake-provider and SDK-mock send paths pass; a real send from the new default sender `Vaultora <no-reply@vaultora.priceshield.web.id>` failed with HTTP 403 — the domain is not verified on the stored key's Resend account (a diagnostic send from `onboarding@resend.dev` with the same key succeeded, so the key is valid) — a green send test is not delivery proof |
 | 4 | Correct OTP | PASS | `api/email-otp.test.ts` "verifies a correct code and the code is single-use" |
 | 5 | Incorrect OTP | PASS | `api/email-otp.test.ts` "counts wrong codes down and locks out at 5 attempts"; `App.test.tsx` wrong code shows attempts remaining |
 | 6 | Expired OTP | PASS | `api/email-otp.test.ts` "rejects an expired code and deletes the record" |
@@ -608,6 +620,9 @@ Requires `RESEND_API_KEY` set on the deployment (and
 `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` if the preview
 runs on more than one serverless instance — without them the
 in-memory store cannot verify a code stored by another instance).
+`RESEND_FROM_EMAIL` defaults to `Vaultora
+<no-reply@vaultora.priceshield.web.id>` on the verified domain;
+`APP_BASE_URL` adds an "Open VAULTORA" link to the email when set.
 Without the Resend key the flow stops at send with a plain
 "not configured" error; do not call that a delivery failure.
 

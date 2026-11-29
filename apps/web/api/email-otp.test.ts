@@ -10,7 +10,7 @@
  * Resend key in this environment, so it can only be verified live
  * once `RESEND_API_KEY` is set on a deployment.
  */
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   CODE_TTL_MS,
   RESEND_COOLDOWN_MS,
@@ -20,8 +20,27 @@ import {
 import type { EmailOtpRequest, EmailOtpResponse } from "./email-otp-handler";
 import { InMemoryOtpStore } from "./email-otp-store";
 import type { OtpStore } from "./email-otp-store";
-import { buildVerificationEmail } from "./email-provider";
+import {
+  DEFAULT_FROM_EMAIL,
+  ResendEmailProvider,
+  buildVerificationEmail,
+  createEmailProvider,
+} from "./email-provider";
 import type { EmailProvider } from "./email-provider";
+
+// The Resend SDK is mocked at the module boundary: the provider tests
+// assert what the SDK is asked to send, never a real key or network.
+const { mockEmailsSend } = vi.hoisted(() => ({ mockEmailsSend: vi.fn() }));
+
+vi.mock("resend", () => ({
+  Resend: class MockResend {
+    emails = { send: mockEmailsSend };
+    apiKey: string | undefined;
+    constructor(apiKey?: string) {
+      this.apiKey = apiKey;
+    }
+  },
+}));
 
 const CONTRACT_ID = `C${"A".repeat(55)}`;
 const OTHER_CONTRACT_ID = `C${"B".repeat(55)}`;
@@ -563,15 +582,115 @@ describe("email OTP: content", () => {
     const message = buildVerificationEmail(EMAIL, "123456", CONTRACT_ID);
     expect(message.subject).toBe("Your VAULTORA verification code");
     expect(message.to).toBe(EMAIL);
+    expect(message.from).toBe(DEFAULT_FROM_EMAIL);
     expect(message.text).toContain("123456");
-    expect(message.text).toContain("valid for 10 minutes");
+    expect(message.text).toContain("valid for 5 minutes");
     expect(message.text).toContain(CONTRACT_ID);
     expect(message.text).toContain("Never share this code");
     expect(message.text).toContain("If you did not request this code");
     expect(message.text).toContain("cannot restore your wallet");
     expect(message.text).toContain("no keys or secrets");
+    expect(message.text).not.toContain("Open VAULTORA");
     expect(message.html).toContain("123456");
     expect(message.html).toContain(CONTRACT_ID);
     expect(message.text).not.toMatch(/seed|private key/i);
+  });
+
+  it("includes an Open VAULTORA link when APP_BASE_URL is set", () => {
+    const message = buildVerificationEmail(
+      EMAIL,
+      "123456",
+      CONTRACT_ID,
+      DEFAULT_FROM_EMAIL,
+      "https://vaultora.example.com",
+    );
+    expect(message.text).toContain("Open VAULTORA: https://vaultora.example.com");
+    expect(message.html).toContain(
+      '<a href="https://vaultora.example.com">Open VAULTORA</a>',
+    );
+  });
+
+  it("omits the link for a non-http(s) base URL", () => {
+    const message = buildVerificationEmail(
+      EMAIL,
+      "123456",
+      CONTRACT_ID,
+      DEFAULT_FROM_EMAIL,
+      "javascript:alert(1)",
+    );
+    expect(message.text).not.toContain("Open VAULTORA");
+    expect(message.html).not.toContain("Open VAULTORA");
+  });
+});
+
+describe("email OTP: Resend SDK provider", () => {
+  beforeEach(() => {
+    mockEmailsSend.mockReset();
+  });
+
+  function okResult() {
+    return { data: { id: "email_123" }, error: null, headers: null };
+  }
+
+  it("sends through the SDK with the default sender", async () => {
+    mockEmailsSend.mockResolvedValue(okResult());
+    const provider = new ResendEmailProvider("test-key");
+    await provider.sendVerificationCode(EMAIL, "123456", CONTRACT_ID);
+    expect(mockEmailsSend).toHaveBeenCalledTimes(1);
+    const payload = mockEmailsSend.mock.calls[0][0];
+    expect(payload).toMatchObject({
+      from: DEFAULT_FROM_EMAIL,
+      to: [EMAIL],
+      subject: "Your VAULTORA verification code",
+    });
+    expect(payload.text).toContain("123456");
+    expect(payload.text).toContain("valid for 5 minutes");
+    expect(payload.text).not.toContain("Open VAULTORA");
+  });
+
+  it("passes RESEND_FROM_EMAIL and APP_BASE_URL overrides through", async () => {
+    mockEmailsSend.mockResolvedValue(okResult());
+    const provider = createEmailProvider({
+      RESEND_API_KEY: "test-key",
+      RESEND_FROM_EMAIL: "Custom <custom@example.com>",
+      APP_BASE_URL: "https://vaultora.example.com",
+    });
+    expect(provider).not.toBeNull();
+    await provider?.sendVerificationCode(EMAIL, "123456", CONTRACT_ID);
+    const payload = mockEmailsSend.mock.calls[0][0];
+    expect(payload.from).toBe("Custom <custom@example.com>");
+    expect(payload.text).toContain("Open VAULTORA: https://vaultora.example.com");
+    expect(payload.html).toContain(
+      '<a href="https://vaultora.example.com">Open VAULTORA</a>',
+    );
+  });
+
+  it("returns null when no API key is set", () => {
+    expect(createEmailProvider({})).toBeNull();
+    expect(createEmailProvider({ RESEND_API_KEY: "   " })).toBeNull();
+  });
+
+  it("throws a rejected-message error when the SDK returns an error", async () => {
+    mockEmailsSend.mockResolvedValue({
+      data: null,
+      error: {
+        message: "Invalid `from` address.",
+        statusCode: 403,
+        name: "invalid_from_address",
+      },
+      headers: null,
+    });
+    const provider = new ResendEmailProvider("test-key");
+    await expect(provider.sendVerificationCode(EMAIL, "123456", CONTRACT_ID)).rejects.toThrow(
+      "status 403",
+    );
+  });
+
+  it("throws a did-not-respond error when the SDK throws", async () => {
+    mockEmailsSend.mockRejectedValue(new Error("network down"));
+    const provider = new ResendEmailProvider("test-key");
+    await expect(provider.sendVerificationCode(EMAIL, "123456", CONTRACT_ID)).rejects.toThrow(
+      "did not respond",
+    );
   });
 });

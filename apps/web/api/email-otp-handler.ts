@@ -4,8 +4,10 @@
  * Loaded dynamically by `api/email-otp.ts` (thin entry point) so a failure
  * to load surfaces as a JSON error instead of a bare platform 500 — the
  * same pattern as the relayer (`api/relayer.ts` / `api/relayer-handler.ts`).
- * Same-origin Vercel serverless function (Node runtime), no new
- * dependencies: global `fetch` and WebCrypto (`globalThis.crypto`) only.
+ * Same-origin Vercel serverless function (Node runtime). Email sending
+ * goes through the official Resend SDK (`resend` package) via the
+ * provider (`email-provider.ts`); the handler itself uses WebCrypto
+ * (`globalThis.crypto`) only.
  * WebCrypto is used deliberately instead of `node:crypto`: the project
  * has no `@types/node`, so a `node:crypto` import fails typechecking,
  * while `crypto.subtle` / `crypto.getRandomValues` are typed by the
@@ -28,7 +30,7 @@
  * Security controls (all enforced server-side):
  *  - Only the SHA-256 hex hash of the code is stored; the plaintext code
  *    is never stored, logged, or returned in any response.
- *  - Code TTL 10 minutes; 5 wrong attempts then lockout; resend
+ *  - Code TTL 5 minutes; 5 wrong attempts then lockout; resend
  *    cooldown 60 seconds; max 5 sends per wallet+email per hour.
  *  - Best-effort per-IP rate limiting (20 requests / 10 minutes), the
  *    same approach as the relayer: the limit is per function instance,
@@ -57,8 +59,8 @@ import type { OtpStore } from "./email-otp-store.js";
 // tsconfig, which does not include `@types/node`.
 declare const process: { env: Record<string, string | undefined> };
 
-/** A code is valid for 10 minutes. */
-export const CODE_TTL_MS = 10 * 60 * 1000;
+/** A code is valid for 5 minutes. */
+export const CODE_TTL_MS = 5 * 60 * 1000;
 /** Wrong-code attempts before the code is invalidated. */
 export const MAX_ATTEMPTS = 5;
 /** Minimum wait between sends for the same wallet + email. */

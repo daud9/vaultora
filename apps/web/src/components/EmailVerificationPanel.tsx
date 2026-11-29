@@ -214,7 +214,7 @@ export default function EmailVerificationPanel(props: EmailVerificationPanelProp
           </details>
         )}
         <p className="fine-print">
-          You cannot skip this step. The code expires in 10 minutes and can be resent after a
+          You cannot skip this step. The code expires in 5 minutes and can be resent after a
           short wait.
         </p>
       </div>
@@ -226,7 +226,7 @@ export default function EmailVerificationPanel(props: EmailVerificationPanelProp
       <h3>Check your email</h3>
       <p className="panel-copy">
         We sent a 6-digit code to <strong>{email}</strong>. It expires in{" "}
-        {expiresInMs > 0 ? formatCountdown(expiresInMs) : "10 minutes"} — enter it below to
+        {expiresInMs > 0 ? formatCountdown(expiresInMs) : "5 minutes"} — enter it below to
         verify this address.
       </p>
       <form
@@ -278,7 +278,7 @@ export default function EmailVerificationPanel(props: EmailVerificationPanelProp
         </p>
       )}
       <p className="fine-print">
-        The code is valid for 10 minutes. After 5 incorrect attempts you will need a new code.
+        The code is valid for 5 minutes. After 5 incorrect attempts you will need a new code.
       </p>
     </div>
   );
