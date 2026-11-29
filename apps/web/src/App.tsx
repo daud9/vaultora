@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { FormEvent, ReactNode, SVGProps } from "react";
-import RelayApp from "./relay/RelayApp";
 import {
   addActivity,
   createVaultSession,
@@ -277,8 +276,6 @@ function App() {
   const [cloudVaultInfo, setCloudVaultInfo] = useState<CloudVaultInfo | null>(null);
   const [cloudSyncResult, setCloudSyncResult] = useState<CloudSyncResult | null>(null);
   const [section, setSection] = useState<Section>(() => sectionFromHash());
-  // Relay lives under #relay and renders instead of the Stellar vault shell.
-  const [relayOpen, setRelayOpen] = useState(() => window.location.hash.startsWith("#relay"));
   const [documents, setDocuments] = useState<VaultDocument[]>([]);
   const [workspaces, setWorkspaces] = useState<VaultWorkspace[]>([]);
   const [savedLinks, setSavedLinks] = useState<VaultSavedLink[]>([]);
@@ -388,7 +385,7 @@ function App() {
   useEffect(() => {
     let alive = true;
     void hasLocalVault().then((exists) => { if (alive) setAccessMode(exists ? "locked" : "setup"); }).catch(() => { if (alive) { setAccessMode("setup"); setAccessError("This browser could not open local vault storage."); } });
-    const onHashChange = () => { setSection(sectionFromHash()); setRelayOpen(window.location.hash.startsWith("#relay")); };
+    const onHashChange = () => setSection(sectionFromHash());
     window.addEventListener("hashchange", onHashChange);
     return () => { alive = false; window.removeEventListener("hashchange", onHashChange); };
   }, []);
@@ -1385,9 +1382,6 @@ function App() {
       default: return renderOverview();
     }
   };
-
-  // Relay (QoreChain) is a separate surface from the Stellar vault.
-  if (relayOpen) return <RelayApp />;
 
   if (!session) return <AccessScreen mode={accessMode} busy={accessBusy} error={accessError} onSubmit={(passphrase, confirmation) => void handleAccess(passphrase, confirmation)} cloudControls={renderCloudControls("access")} onCancelRestore={() => setAccessMode("setup")} />;
 

@@ -33,73 +33,6 @@ export const VERIFICATION_EMAIL_SUBJECT = "Your VAULTORA verification code";
 
 export interface EmailProvider {
   sendVerificationCode(email: string, code: string, contractId: string): Promise<void>;
-  /** Relay notifications. Optional so existing providers stay compatible. */
-  sendRelayNotification?(message: RelayEmail): Promise<void>;
-}
-
-export interface RelayEmail {
-  from: string;
-  to: string;
-  subject: string;
-  text: string;
-  html: string;
-}
-
-/**
- * Relay "document received" notification. Contains only the doc id, sender
- * address, file name and expiry — never the document, never a key, never a
- * download link that bypasses verification. The recipient still has to open
- * Relay and verify the commitment before the file is shown.
- */
-export function buildRelayDocumentReceivedEmail(args: {
-  email: string;
-  docId: string;
-  senderAddress: string;
-  fileName: string;
-  expiresAt: string | null;
-  appBaseUrl: string;
-  from?: string;
-}): RelayEmail {
-  const link = `${args.appBaseUrl.replace(/\/+$/, "")}/#relay/received`;
-  const subject = "You received a secure document via VAULTORA Relay";
-  const text =
-    `You received an encrypted document via VAULTORA Relay.\n\n` +
-    `From: ${args.senderAddress}\nFile: ${args.fileName}\nDocument ID: ${args.docId}\n` +
-    (args.expiresAt ? `Expires: ${args.expiresAt}\n` : ``) +
-    `\nOpen it in Relay to verify and decrypt it: ${link}\n\n` +
-    `The document was encrypted for you before upload. Only you can decrypt it. ` +
-    `If you were not expecting this document, do not open it.\n`;
-  const html =
-    `<p>You received an encrypted document via VAULTORA Relay.</p>` +
-    `<p>From: <code>${args.senderAddress}</code><br>File: ${args.fileName}<br>Document ID: <code>${args.docId}</code>` +
-    (args.expiresAt ? `<br>Expires: ${args.expiresAt}` : ``) +
-    `</p><p><a href="${link}">Open it in Relay to verify and decrypt it</a></p>` +
-    `<p>The document was encrypted for you before upload. Only you can decrypt it. ` +
-    `If you were not expecting this document, do not open it.</p>`;
-  return { from: args.from ?? DEFAULT_FROM_EMAIL, to: args.email, subject, text, html };
-}
-
-/** Relay security notification (new device unlock, revocation, failed unlocks). No secrets, no codes. */
-export function buildRelaySecurityEmail(args: {
-  email: string;
-  event: string;
-  detail: string;
-  appBaseUrl: string;
-  from?: string;
-}): RelayEmail {
-  const link = `${args.appBaseUrl.replace(/\/+$/, "")}/#relay/security`;
-  const subject = `VAULTORA Relay security notice: ${args.event}`;
-  const text =
-    `VAULTORA Relay security notice.\n\nEvent: ${args.event}\n${args.detail}\n\n` +
-    `Review your Relay security settings: ${link}\n\n` +
-    `If this was not you, lock your Relay wallet from that page and contact support. ` +
-    `This email contains no keys or recovery codes.\n`;
-  const html =
-    `<p>VAULTORA Relay security notice.</p><p>Event: <strong>${args.event}</strong><br>${args.detail}</p>` +
-    `<p><a href="${link}">Review your Relay security settings</a></p>` +
-    `<p>If this was not you, lock your Relay wallet from that page. ` +
-    `This email contains no keys or recovery codes.</p>`;
-  return { from: args.from ?? DEFAULT_FROM_EMAIL, to: args.email, subject, text, html };
 }
 
 export interface VerificationEmail {
@@ -173,31 +106,6 @@ export class ResendEmailProvider implements EmailProvider {
     }
     if (!res.ok) {
       // Do not echo the provider body: it can contain account details.
-      throw new Error(`The email service rejected the message (status ${res.status}). Try again.`);
-    }
-  }
-
-  async sendRelayNotification(message: RelayEmail): Promise<void> {
-    let res: Response;
-    try {
-      res = await fetch(RESEND_API_URL, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${this.apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          from: message.from,
-          to: [message.to],
-          subject: message.subject,
-          text: message.text,
-          html: message.html,
-        }),
-      });
-    } catch {
-      throw new Error("The email service did not respond. Try again.");
-    }
-    if (!res.ok) {
       throw new Error(`The email service rejected the message (status ${res.status}). Try again.`);
     }
   }
